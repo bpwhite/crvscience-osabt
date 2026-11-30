@@ -434,4 +434,38 @@ mod tests {
         assert!(crispr_json.contains("\"top_guides\": ["));
         assert!(crispr_json.contains("\"candidate_count\":"));
     }
+
+    #[test]
+    fn exports_edna_and_popgen_json_summaries_with_cli_temp_files() {
+        let edna_out = std::env::temp_dir().join("osabt_edna_cli_test_summary.json");
+        let _ = std::fs::remove_file(&edna_out);
+        crate::edna_cli::run_edna_cli(crate::edna_cli::EdnaArgs {
+            command: Some(crate::edna_cli::EdnaSubcommand::Diversity {
+                fastq: None,
+                barcodes: None,
+                json_out: Some(edna_out.clone()),
+            }),
+        })
+        .expect("edna diversity --json-out should succeed");
+        let edna_raw = std::fs::read_to_string(&edna_out).expect("read edna json");
+        let _ = std::fs::remove_file(&edna_out);
+        assert!(edna_raw.contains("\"schema_version\": \"osabt-edna-diversity/v1\""));
+        assert!(edna_raw.contains("\"clean_asv_count\":"));
+        assert!(edna_raw.contains("\"samples\": ["));
+
+        let pop_out = std::env::temp_dir().join("osabt_popgen_cli_test_summary.json");
+        let _ = std::fs::remove_file(&pop_out);
+        crate::popgen_cli::run_popgen_cli(crate::popgen_cli::PopGenArgs {
+            command: Some(crate::popgen_cli::PopGenSubcommand::Diversity {
+                fasta: None,
+                json_out: Some(pop_out.clone()),
+            }),
+        })
+        .expect("popgen diversity --json-out should succeed");
+        let pop_raw = std::fs::read_to_string(&pop_out).expect("read popgen json");
+        let _ = std::fs::remove_file(&pop_out);
+        assert!(pop_raw.contains("\"schema_version\": \"osabt-batch-summary/v1\""));
+        assert!(pop_raw.contains("\"nucleotide_diversity_pi\":"));
+        assert!(pop_raw.contains("\"tajima_d\":"));
+    }
 }

@@ -59,6 +59,10 @@ pub enum PopGenSubcommand {
         /// Optional aligned multi-FASTA file (omit for built-in PNW Dicamptodon `cytb` dataset).
         #[arg(long)]
         fasta: Option<PathBuf>,
+
+        /// Optional output path for a reproducible structured JSON PopGen summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Audit a diploid `.vcf` for Weir & Cockerham (1984) `F_IS/F_ST/F_IT` and Wigginton (2005) exact `HWE`.
@@ -89,7 +93,11 @@ pub fn run_popgen_cli(args: PopGenArgs) -> Result<(), String> {
     match args.command {
         None => launch_default_gui(None, None),
         Some(PopGenSubcommand::Gui { fasta, vcf }) => launch_default_gui(fasta, vcf),
-        Some(PopGenSubcommand::Diversity { fasta }) => {
+        Some(PopGenSubcommand::Diversity { fasta, json_out }) => {
+            let label = fasta
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("PNW_Dicamptodon_cytb_Demo"));
             let raw = if let Some(fp) = fasta {
                 fs::read_to_string(&fp)
                     .map_err(|e| format!("Failed reading FASTA '{}': {e}", fp.display()))?
@@ -122,6 +130,12 @@ pub fn run_popgen_cli(args: PopGenArgs) -> Result<(), String> {
                     "  {:21} vs {:21} : d_XY={:.4} | d_a={:.4} | F_ST={:.4}",
                     p.pop_a, p.pop_b, p.d_xy, p.net_d_a, p.hudson_fst
                 );
+            }
+            if let Some(jp) = json_out {
+                let payload = crate::json_util::export_popgen_summary_json(&label, &rep);
+                fs::write(&jp, payload)
+                    .map_err(|e| format!("Failed writing JSON summary '{}': {e}", jp.display()))?;
+                println!("Saved PopGen JSON diversity summary -> {}", jp.display());
             }
             Ok(())
         }

@@ -86,6 +86,10 @@ pub enum EdnaSubcommand {
 
         #[arg(long)]
         barcodes: Option<PathBuf>,
+
+        /// Optional output path for a reproducible structured JSON diversity summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Generate exact Hurlbert (1971) hypergeometric rarefaction curves across subsample depths and export `.svg`.
@@ -145,7 +149,15 @@ pub fn run_edna_cli(args: EdnaArgs) -> Result<(), String> {
             }
             Ok(())
         }
-        Some(EdnaSubcommand::Diversity { fastq, barcodes }) => {
+        Some(EdnaSubcommand::Diversity {
+            fastq,
+            barcodes,
+            json_out,
+        }) => {
+            let label = fastq
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("PNW_12S_Demo"));
             let rep = run_or_demo_pipeline(
                 fastq.as_ref(),
                 barcodes.as_ref(),
@@ -179,6 +191,12 @@ pub fn run_edna_cli(args: EdnaArgs) -> Result<(), String> {
                     .collect::<Vec<_>>()
                     .join("\t");
                 println!("  {name:15}\t{row_str}");
+            }
+            if let Some(jp) = json_out {
+                let payload = crate::json_util::export_edna_diversity_summary_json(&label, &div);
+                fs::write(&jp, payload)
+                    .map_err(|e| format!("Failed writing JSON summary '{}': {e}", jp.display()))?;
+                println!("Saved eDNA JSON diversity summary -> {}", jp.display());
             }
             Ok(())
         }
