@@ -28,6 +28,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
 
+use crate::json_util::{
+    export_survival_km_summary_json, export_survival_lc50_summary_json, write_json_summary_file,
+};
 use crate::survival_core::{
     compute_kaplan_meier_curves, compute_log_rank_test, demo_survival_cohort_csv,
     fit_cox_proportional_hazards, parse_survival_csv,
@@ -76,6 +79,10 @@ pub enum SurvivalSubcommand {
     Km {
         #[arg(long)]
         input: Option<PathBuf>,
+
+        /// Optional path to write structured reproducible JSON summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Fit Cox (1972) proportional-hazards partial-likelihood regression (`HR` & 95% CI).
@@ -98,6 +105,10 @@ pub enum SurvivalSubcommand {
 
         #[arg(long)]
         svg_out: Option<PathBuf>,
+
+        /// Optional path to write structured reproducible JSON summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -106,7 +117,11 @@ pub fn run_survival_cli(args: SurvivalArgs) -> Result<(), String> {
     match args.command {
         None => launch_default_tui(None, None),
         Some(SurvivalSubcommand::Tui { survival, ecotox }) => launch_default_tui(survival, ecotox),
-        Some(SurvivalSubcommand::Km { input }) => {
+        Some(SurvivalSubcommand::Km { input, json_out }) => {
+            let label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_survival_cohort"));
             let raw = if let Some(p) = input {
                 fs::read_to_string(&p)
                     .map_err(|e| format!("Failed reading survival CSV '{}': {e}", p.display()))?
@@ -127,11 +142,17 @@ pub fn run_survival_cli(args: SurvivalArgs) -> Result<(), String> {
                     c.group, c.total_n, c.total_events, med, fin
                 );
             }
-            if let Ok(lr) = compute_log_rank_test(&obs) {
+            let log_rank = compute_log_rank_test(&obs).ok();
+            if let Some(ref lr) = log_rank {
                 println!(
                     "  Mantel (1966) Log-Rank ({} vs {}): Chi^2 = {:.3}, p = {:.5}",
                     lr.group_a, lr.group_b, lr.chi_square, lr.p_value
                 );
+            }
+            if let Some(out) = json_out {
+                let json = export_survival_km_summary_json(&label, &curves, log_rank.as_ref());
+                write_json_summary_file(&out, &json, "Survival KM")?;
+                println!("Wrote Survival KM JSON summary -> {}", out.display());
             }
             Ok(())
         }
@@ -165,7 +186,12 @@ pub fn run_survival_cli(args: SurvivalArgs) -> Result<(), String> {
             input,
             link,
             svg_out,
+            json_out,
         }) => {
+            let label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_ecotox_lc50"));
             let raw = if let Some(p) = input {
                 fs::read_to_string(&p)
                     .map_err(|e| format!("Failed reading ecotox CSV '{}': {e}", p.display()))?
@@ -193,6 +219,11 @@ pub fn run_survival_cli(args: SurvivalArgs) -> Result<(), String> {
                 fs::write(&out, svg)
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", out.display()))?;
                 println!("Wrote Survival & LC50 SVG -> {}", out.display());
+            }
+            if let Some(out) = json_out {
+                let json = export_survival_lc50_summary_json(&label, pts.len(), &rep);
+                write_json_summary_file(&out, &json, "Survival LC50")?;
+                println!("Wrote Survival LC50 JSON summary -> {}", out.display());
             }
             Ok(())
         }

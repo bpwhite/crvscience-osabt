@@ -318,6 +318,16 @@ const TOOL_CATALOG: [ToolMeta; 20] = [
     },
 ];
 
+#[derive(Clone, Copy)]
+enum PaletteAction {
+    LaunchTool(ToolId),
+    FilterDomain(Option<ToolDomain>),
+    GoHome,
+    ToggleRail,
+    FocusSearch,
+    ToggleAbout,
+}
+
 /// Unified desktop application wrapping all 20 OSABT scientific tools.
 pub struct OsabtWorkbenchApp {
     active_tool: Option<ToolId>,
@@ -351,6 +361,10 @@ pub struct OsabtWorkbenchApp {
     about_open: bool,
     focus_search: bool,
     prev_wants_kb: bool,
+    command_palette_open: bool,
+    command_palette_query: String,
+    command_palette_idx: usize,
+    palette_focus_pending: bool,
 }
 
 impl Default for OsabtWorkbenchApp {
@@ -391,6 +405,10 @@ impl OsabtWorkbenchApp {
             about_open: false,
             focus_search: false,
             prev_wants_kb: false,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_idx: 0,
+            palette_focus_pending: false,
         }
     }
 
@@ -409,6 +427,10 @@ impl OsabtWorkbenchApp {
 
     pub fn is_about_open(&self) -> bool {
         self.about_open
+    }
+
+    pub fn is_command_palette_open(&self) -> bool {
+        self.command_palette_open
     }
 
     pub fn search_query(&self) -> &str {
@@ -498,6 +520,18 @@ impl OsabtWorkbenchApp {
                     .clicked()
                 {
                     self.rail_open = !self.rail_open;
+                }
+
+                if ui
+                    .button("Palette (Ctrl+K)")
+                    .on_hover_text("Open Quick-Command Palette to jump across all 20 tools & actions (Ctrl+K)")
+                    .clicked()
+                {
+                    self.command_palette_open = !self.command_palette_open;
+                    if self.command_palette_open {
+                        self.palette_focus_pending = true;
+                        self.command_palette_idx = 0;
+                    }
                 }
 
                 ui.separator();
@@ -815,13 +849,199 @@ impl OsabtWorkbenchApp {
         }
     }
 
+    fn execute_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::LaunchTool(id) => self.select_tool(id),
+            PaletteAction::FilterDomain(dom) => {
+                self.domain_filter = dom;
+                self.active_tool = None;
+            }
+            PaletteAction::GoHome => {
+                self.active_tool = None;
+            }
+            PaletteAction::ToggleRail => {
+                self.rail_open = !self.rail_open;
+            }
+            PaletteAction::FocusSearch => {
+                self.focus_search = true;
+            }
+            PaletteAction::ToggleAbout => {
+                self.about_open = !self.about_open;
+            }
+        }
+        self.command_palette_open = false;
+    }
+
+    fn draw_command_palette_modal(&mut self, ctx: &egui::Context) {
+        if !self.command_palette_open {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.command_palette_open = false;
+            return;
+        }
+
+        let q = self.command_palette_query.trim().to_ascii_lowercase();
+        let matches = |hay: &str| -> bool {
+            if q.is_empty() {
+                return true;
+            }
+            let lower = hay.to_ascii_lowercase();
+            q.split_whitespace().all(|tok| lower.contains(tok))
+        };
+
+        let mut entries: Vec<(String, PaletteAction)> = Vec::with_capacity(32);
+        for meta in &TOOL_CATALOG {
+            let label = format!(
+                "[Tool #{:02}] {} — {} ({})",
+                meta.num,
+                meta.short_name,
+                meta.title,
+                meta.domain.label()
+            );
+            let search_hay = format!("{label} {} {}", meta.summary, meta.exports);
+            if matches(&search_hay) {
+                entries.push((label, PaletteAction::LaunchTool(meta.id)));
+            }
+        }
+        for dom in ToolDomain::ALL {
+            let label = format!("[Filter] Domain: {}", dom.label());
+            if matches(&label) {
+                entries.push((label, PaletteAction::FilterDomain(Some(dom))));
+            }
+        }
+        for (label, act) in [
+            (
+                String::from("[Filter] Show All 20 Tools (Reset Domain Filter)"),
+                PaletteAction::FilterDomain(None),
+            ),
+            (
+                String::from("[Nav] Return to Suite Home Launcher (Esc)"),
+                PaletteAction::GoHome,
+            ),
+            (
+                String::from("[View] Toggle Left Navigation Rail (Ctrl+B)"),
+                PaletteAction::ToggleRail,
+            ),
+            (
+                String::from("[View] Focus Header Tool Search (Ctrl+F)"),
+                PaletteAction::FocusSearch,
+            ),
+            (
+                String::from("[Help] Toggle About OSABT & Shortcuts (F1)"),
+                PaletteAction::ToggleAbout,
+            ),
+        ] {
+            if matches(&label) {
+                entries.push((label, act));
+            }
+        }
+
+        if entries.is_empty() {
+            self.command_palette_idx = 0;
+        } else {
+            if self.command_palette_idx >= entries.len() {
+                self.command_palette_idx = entries.len() - 1;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                self.command_palette_idx = (self.command_palette_idx + 1) % entries.len();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                self.command_palette_idx = if self.command_palette_idx == 0 {
+                    entries.len() - 1
+                } else {
+                    self.command_palette_idx - 1
+                };
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                let act = entries[self.command_palette_idx].1;
+                self.execute_palette_action(act);
+                return;
+            }
+        }
+
+        let mut open = self.command_palette_open;
+        let mut chosen: Option<PaletteAction> = None;
+        egui::Window::new("Quick-Command Palette (Ctrl+K)")
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(15, 23, 42))
+                    .stroke(Stroke::new(1.5_f32, Color32::from_rgb(56, 189, 248)))
+                    .rounding(8.0)
+                    .inner_margin(Margin::same(14.0)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(520.0);
+                ui.set_max_width(560.0);
+                let prev_q = self.command_palette_query.clone();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.command_palette_query)
+                        .id_salt("osabt_command_palette_input")
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Type tool #, name, domain, or action (Up/Down + Enter)..."),
+                );
+                if self.palette_focus_pending {
+                    resp.request_focus();
+                    self.palette_focus_pending = false;
+                }
+                if self.command_palette_query != prev_q {
+                    self.command_palette_idx = 0;
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("osabt_command_palette_scroll")
+                    .max_height(330.0)
+                    .show(ui, |ui| {
+                        if entries.is_empty() {
+                            ui.label(
+                                RichText::new("No matching commands.")
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        } else {
+                            for (idx, (label, act)) in entries.iter().enumerate() {
+                                let selected = idx == self.command_palette_idx;
+                                let resp = ui.add_sized(
+                                    [ui.available_width(), 24.0],
+                                    egui::SelectableLabel::new(selected, label.as_str()),
+                                );
+                                if selected {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if resp.clicked() {
+                                    chosen = Some(*act);
+                                }
+                            }
+                        }
+                    });
+            });
+        if let Some(act) = chosen {
+            self.execute_palette_action(act);
+        } else if !open {
+            self.command_palette_open = false;
+        }
+    }
+
     pub fn draw_panels(&mut self, ctx: &egui::Context) {
         if !self.visuals_applied {
             Self::apply_dark_slate_theme(ctx);
             self.visuals_applied = true;
         }
+        if Self::ctrl_key_pressed(ctx, egui::Key::K) {
+            self.command_palette_open = !self.command_palette_open;
+            if self.command_palette_open {
+                self.palette_focus_pending = true;
+                self.command_palette_idx = 0;
+            }
+        }
+        let palette_was_open = self.command_palette_open;
         let wants_kb = ctx.wants_keyboard_input();
-        if !wants_kb {
+        if !wants_kb && !palette_was_open {
             if Self::ctrl_key_pressed(ctx, egui::Key::B) {
                 self.rail_open = !self.rail_open;
             }
@@ -837,10 +1057,14 @@ impl OsabtWorkbenchApp {
             self.draw_home_launcher(ctx);
         }
         let about_was_open = self.about_open;
-        crate::brand::draw_about_window(ctx, &mut self.about_open);
+        if !palette_was_open {
+            crate::brand::draw_about_window(ctx, &mut self.about_open);
+        }
+        self.draw_command_palette_modal(ctx);
         if !wants_kb
             && !self.prev_wants_kb
             && !about_was_open
+            && !palette_was_open
             && self.active_tool.is_some()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
@@ -980,5 +1204,38 @@ mod tests {
         assert_eq!(app.active_tool(), None);
         let out = run_key_frame(&ctx, &mut app, None, egui::Modifiers::NONE);
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn command_palette_ctrl_k_filters_navigates_and_launches_tool() {
+        let ctx = egui::Context::default();
+        let mut app = OsabtWorkbenchApp::new();
+        run_key_frame(&ctx, &mut app, None, egui::Modifiers::NONE);
+
+        // Ctrl+K opens Quick-Command Palette
+        run_key_frame(&ctx, &mut app, Some(egui::Key::K), egui::Modifiers::CTRL);
+        assert!(app.is_command_palette_open());
+
+        // ArrowDown twice moves from #01 Bench -> #02 Plasmid -> #03 DwC; Enter launches DwC and closes palette
+        run_key_frame(&ctx, &mut app, Some(egui::Key::ArrowDown), egui::Modifiers::NONE);
+        run_key_frame(&ctx, &mut app, Some(egui::Key::ArrowDown), egui::Modifiers::NONE);
+        run_key_frame(&ctx, &mut app, Some(egui::Key::Enter), egui::Modifiers::NONE);
+        assert!(!app.is_command_palette_open());
+        assert_eq!(app.active_tool(), Some(ToolId::Dwc));
+
+        // Reopen with Ctrl+K and dismiss with Escape without leaving active tool
+        run_key_frame(&ctx, &mut app, Some(egui::Key::K), egui::Modifiers::CTRL);
+        assert!(app.is_command_palette_open());
+        run_key_frame(&ctx, &mut app, Some(egui::Key::Escape), egui::Modifiers::NONE);
+        assert!(!app.is_command_palette_open());
+        assert_eq!(app.active_tool(), Some(ToolId::Dwc));
+
+        // Filter query narrows to Flux (#20) and Enter launches it
+        run_key_frame(&ctx, &mut app, Some(egui::Key::K), egui::Modifiers::CTRL);
+        app.command_palette_query = String::from("FvCB");
+        run_key_frame(&ctx, &mut app, None, egui::Modifiers::NONE);
+        run_key_frame(&ctx, &mut app, Some(egui::Key::Enter), egui::Modifiers::NONE);
+        assert!(!app.is_command_palette_open());
+        assert_eq!(app.active_tool(), Some(ToolId::Flux));
     }
 }

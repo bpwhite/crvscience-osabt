@@ -29,6 +29,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
 
+use crate::json_util::{
+    export_kinetics_inhibit_summary_json, export_kinetics_morrison_summary_json,
+    write_json_summary_file,
+};
 use crate::kinetics_core::{
     convert_ic50_cheng_prusoff, demo_competitive_kinase_matrix_csv, demo_morrison_tight_binding_csv,
     fit_global_reversible_inhibition, fit_morrison_tight_binding, fit_single_substrate_models,
@@ -89,6 +93,10 @@ pub enum KineticsSubcommand {
         /// Optional path to write 2-panel Michaelis–Menten + Eadie–Hofstee `.svg` plot.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+
+        /// Optional path to write structured reproducible JSON summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Fit Morrison's (1969) tight-binding quadratic equation to recover active `[E]_T` and `Ki_app` / intrinsic `Ki`.
@@ -116,6 +124,10 @@ pub enum KineticsSubcommand {
         /// Optional path to write `.svg` Morrison tight-binding titration plot.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+
+        /// Optional path to write structured reproducible JSON summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Convert classical `IC50` (`nM`) to `Ki` (`nM`) via Cheng & Prusoff (1973).
@@ -159,7 +171,15 @@ pub fn run_kinetics_cli(args: KineticsArgs) -> Result<(), String> {
             }
             Ok(())
         }
-        Some(KineticsSubcommand::Inhibit { input, svg_out }) => {
+        Some(KineticsSubcommand::Inhibit {
+            input,
+            svg_out,
+            json_out,
+        }) => {
+            let label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_kinase_matrix"));
             let pts = load_or_demo_matrix(input.as_ref())?;
             let fits = fit_global_reversible_inhibition(&pts)?;
             println!("=== OSABT Kinetics — Global 2D Reversible Inhibition AICc Ranking ===");
@@ -184,6 +204,11 @@ pub fn run_kinetics_cli(args: KineticsArgs) -> Result<(), String> {
                 })?;
                 println!("Wrote Global Inhibition + Eadie–Hofstee SVG -> {}", out.display());
             }
+            if let Some(out) = json_out {
+                let json = export_kinetics_inhibit_summary_json(&label, pts.len(), &fits);
+                write_json_summary_file(&out, &json, "Kinetics Inhibition")?;
+                println!("Wrote Kinetics Inhibition JSON summary -> {}", out.display());
+            }
             Ok(())
         }
         Some(KineticsSubcommand::Morrison {
@@ -193,7 +218,12 @@ pub fn run_kinetics_cli(args: KineticsArgs) -> Result<(), String> {
             substrate_um,
             km_um,
             svg_out,
+            json_out,
         }) => {
+            let label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_morrison_titration"));
             let pts = if let Some(p) = input {
                 let raw = fs::read_to_string(&p)
                     .map_err(|e| format!("Failed reading '{}': {e}", p.display()))?;
@@ -220,6 +250,11 @@ pub fn run_kinetics_cli(args: KineticsArgs) -> Result<(), String> {
                 fs::write(&out, svg)
                     .map_err(|e| format!("Failed writing Morrison SVG '{}': {e}", out.display()))?;
                 println!("Wrote Morrison SVG -> {}", out.display());
+            }
+            if let Some(out) = json_out {
+                let json = export_kinetics_morrison_summary_json(&label, obs.len(), &fit);
+                write_json_summary_file(&out, &json, "Kinetics Morrison")?;
+                println!("Wrote Kinetics Morrison JSON summary -> {}", out.display());
             }
             Ok(())
         }

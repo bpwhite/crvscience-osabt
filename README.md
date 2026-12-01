@@ -31,8 +31,8 @@ cargo run -- flux gui
 
 - **Memory & Unsafe Code Guarantees**: `src/lib.rs` enforces `#![forbid(unsafe_code)]` across the entire 20-tool library; `src/main.rs` enforces `#![deny(unsafe_code)]` with `#[allow(unsafe_code)]` strictly scoped to the Windows `AttachConsole` FFI call.
 - **Zero-Panic Production Paths**: All non-test `.unwrap()` calls across core parsers, spatial/statistical sorters (`f64::total_cmp`), binary `.fcs`/`.stl`/`.bmp` readers, and UTF-8 decoders have been eliminated (`0` remaining).
-- **Structured JSON Summary Export (`osabt::json_util`)**: Deterministic, `NaN`-safe structured JSON summary exporters (`BatchRunSummary`, `export_biodiversity_summary_json`, `export_crispr_summary_json`, `export_statistical_summary_json`, `export_popgen_summary_json`, `export_edna_diversity_summary_json`), plus `--json-out <PATH>` on `osabt dwc lint`, `osabt crispr design`, `osabt edna diversity`, and `osabt popgen diversity`.
-- **Test Suite (`cargo test --release`)**: `94 passed; 0 failed` (`86` library unit tests including panic-resistance edge-case tests for `NaN` coordinates, empty slices, and malformed UTF-8/FASTA/binary inputs + `2` `headless_gui` + `3` `headless_validation` + `3` `suite_integration`).
+- **Structured JSON Summary Export (`osabt::json_util`)**: Deterministic, `NaN`-safe structured JSON summary exporters (`BatchRunSummary`, `export_biodiversity_summary_json`, `export_crispr_summary_json`, `export_statistical_summary_json`, `export_popgen_summary_json`, `export_edna_diversity_summary_json`, `export_flux_aci_summary_json`, `export_flux_stream_summary_json`, `export_kinetics_inhibit_summary_json`, `export_kinetics_morrison_summary_json`, `export_survival_km_summary_json`, `export_survival_lc50_summary_json`), plus `--json-out <PATH>` on `osabt dwc lint`, `osabt crispr design`, `osabt edna diversity`, `osabt popgen diversity`, `osabt flux aci|stream`, `osabt kinetics inhibit|morrison`, and `osabt survival km|lc50`.
+- **Test Suite (`cargo test --release`)**: `96 passed; 0 failed` (`88` library unit tests including panic-resistance edge-case tests, `Ctrl+K` Command Palette navigation, and `flux`/`kinetics`/`survival` `--json-out` CLI exports + `2` `headless_gui` + `3` `headless_validation` + `3` `suite_integration`).
 
 ### Feature Flags & Top-Level CLI Flags
 
@@ -56,6 +56,7 @@ cargo run -- flux gui
 | :--- | :--- | :--- |
 | **Workbench (`osabt`)** | `F1` | Toggle **About OSABT** modal (when not typing in a text widget). |
 | **Workbench (`osabt`)** | `Esc` | Surrenders active text input focus; if unfocused, closes About/paste modal or returns to **Suite Home Launcher**. |
+| **Workbench (`osabt`)** | `Ctrl+K` / `Cmd+K` | Open Quick-Command Palette (`ArrowUp`/`ArrowDown` + `Enter` across all 20 tools, domain filters & layout actions). |
 | **Workbench (`osabt`)** | `Ctrl+F` | Focus the top-bar tool search input (`Search 20 tools...`). |
 | **Workbench (`osabt`)** | `Ctrl+B` | Toggle the left `#01`–`#20` navigation rail. |
 | **Workbench (`osabt`)** | **Reset Filter** | Clears active search query and domain filter when `No matching tools` appears. |

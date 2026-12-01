@@ -31,6 +31,9 @@ use crate::flux_leaf::{demo_fvcb_aci_csv, fit_fvcb_aci_curve, parse_aci_csv};
 use crate::flux_stream::{
     demo_stream_diel_do_csv, fit_odum_stream_metabolism, parse_stream_do_csv, render_flux_svg,
 };
+use crate::json_util::{
+    export_flux_aci_summary_json, export_flux_stream_summary_json, write_json_summary_file,
+};
 
 /// Top-level CLI arguments for `osabt flux`.
 #[derive(Debug, Args)]
@@ -59,6 +62,10 @@ pub enum FluxSubcommand {
 
         #[arg(long)]
         svg_out: Option<PathBuf>,
+
+        /// Optional path to write structured reproducible JSON summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Fit Odum (1956) open-channel diel dissolved-oxygen `GPP`, `ER`, `NEP`, and `K600`.
@@ -68,6 +75,10 @@ pub enum FluxSubcommand {
 
         #[arg(long)]
         svg_out: Option<PathBuf>,
+
+        /// Optional path to write structured reproducible JSON summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -76,7 +87,15 @@ pub fn run_flux_cli(args: FluxArgs) -> Result<(), String> {
     match args.command {
         None => launch_default_gui(None, None),
         Some(FluxSubcommand::Gui { aci, stream }) => launch_default_gui(aci, stream),
-        Some(FluxSubcommand::Aci { input, svg_out }) => {
+        Some(FluxSubcommand::Aci {
+            input,
+            svg_out,
+            json_out,
+        }) => {
+            let label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_fvcb_aci"));
             let raw = if let Some(p) = input {
                 fs::read_to_string(&p)
                     .map_err(|e| format!("Failed reading A-Ci CSV '{}': {e}", p.display()))?
@@ -114,9 +133,22 @@ pub fn run_flux_cli(args: FluxArgs) -> Result<(), String> {
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", out.display()))?;
                 println!("Wrote Dual-Panel Flux SVG -> {}", out.display());
             }
+            if let Some(out) = json_out {
+                let json = export_flux_aci_summary_json(&label, &pts, &fit);
+                write_json_summary_file(&out, &json, "Flux A-Ci")?;
+                println!("Wrote Flux A-Ci JSON summary -> {}", out.display());
+            }
             Ok(())
         }
-        Some(FluxSubcommand::Stream { input, svg_out }) => {
+        Some(FluxSubcommand::Stream {
+            input,
+            svg_out,
+            json_out,
+        }) => {
+            let label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_stream_diel_do"));
             let raw = if let Some(p) = input {
                 fs::read_to_string(&p)
                     .map_err(|e| format!("Failed reading stream CSV '{}': {e}", p.display()))?
@@ -148,6 +180,11 @@ pub fn run_flux_cli(args: FluxArgs) -> Result<(), String> {
                 fs::write(&out, svg)
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", out.display()))?;
                 println!("Wrote Dual-Panel Flux SVG -> {}", out.display());
+            }
+            if let Some(out) = json_out {
+                let json = export_flux_stream_summary_json(&label, &do_pts, &stream_rep);
+                write_json_summary_file(&out, &json, "Flux Stream")?;
+                println!("Wrote Flux Stream JSON summary -> {}", out.display());
             }
             Ok(())
         }
