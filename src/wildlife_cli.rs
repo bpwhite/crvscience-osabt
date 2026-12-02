@@ -28,6 +28,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
+use crate::json_util::{
+    export_wildlife_markrecap_summary_json, export_wildlife_occupancy_summary_json,
+    export_wildlife_plan_summary_json, write_json_summary_file,
+};
 use crate::wildlife_markrecap::{
     analyze_closed_capture_histories, calc_chapman_lincoln_petersen, demo_pnw_capture_history_csv,
     estimate_cjs_apparent_survival, parse_capture_history_csv, render_wildlife_population_svg,
@@ -66,6 +70,10 @@ pub enum WildlifeSubcommand {
         /// Optional path to export 2-panel Occupancy + Capture-Recapture `.svg` figure.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+
+        /// Optional reproducible structured `.json` summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Estimate closed-population abundance (`Chapman–Petersen`, `M0`, `Mt`, `Chao Mh`, `Schnabel`) and open `CJS` survival.
@@ -85,6 +93,10 @@ pub enum WildlifeSubcommand {
         /// Optional 2-sample Lincoln–Petersen recaptured count `R`.
         #[arg(long)]
         recaptured: Option<usize>,
+
+        /// Optional reproducible structured `.json` summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Plan repeat visits `K*` and site count `S*` under imperfect detection (MacKenzie & Royle 2005).
@@ -108,6 +120,10 @@ pub enum WildlifeSubcommand {
         /// Ratio of initial site-setup/travel cost to a single repeat survey cost.
         #[arg(long, default_value_t = 2.0)]
         cost_ratio: f64,
+
+        /// Optional reproducible structured `.json` summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -119,7 +135,15 @@ pub fn run_wildlife_cli(args: WildlifeArgs) -> Result<(), String> {
             occupancy,
             captures,
         }) => launch_default_tui(occupancy, captures),
-        Some(WildlifeSubcommand::Occupancy { input, svg_out }) => {
+        Some(WildlifeSubcommand::Occupancy {
+            input,
+            svg_out,
+            json_out,
+        }) => {
+            let dataset_label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_pnw_occupancy"));
             let raw = if let Some(p) = input {
                 fs::read_to_string(&p)
                     .map_err(|e| format!("Failed reading occupancy file '{}': {e}", p.display()))?
@@ -160,6 +184,11 @@ pub fn run_wildlife_cli(args: WildlifeArgs) -> Result<(), String> {
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", out.display()))?;
                 println!("Wrote diagnostic SVG -> {}", out.display());
             }
+            if let Some(jp) = json_out {
+                let json = export_wildlife_occupancy_summary_json(&dataset_label, &rep);
+                write_json_summary_file(&jp, &json, "wildlife-occupancy summary")?;
+                println!("Wrote occupancy summary JSON -> {}", jp.display());
+            }
             Ok(())
         }
         Some(WildlifeSubcommand::Markrecap {
@@ -167,7 +196,13 @@ pub fn run_wildlife_cli(args: WildlifeArgs) -> Result<(), String> {
             marked,
             captured,
             recaptured,
+            json_out,
         }) => {
+            let dataset_label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_pnw_capture_history"));
+            let mut chapman_opt = None;
             if let (Some(m), Some(c), Some(r)) = (marked, captured, recaptured) {
                 let cp = calc_chapman_lincoln_petersen(m, c, r)?;
                 println!("=== Chapman (1951) / Seber (1970) 2-Sample Lincoln–Petersen ===");
@@ -175,7 +210,18 @@ pub fn run_wildlife_cli(args: WildlifeArgs) -> Result<(), String> {
                     "  M={m}, C={c}, R={r} (Distinct M_t+1={}) => N_hat = {:.2} ± {:.2} (95% CI [{:.1}, {:.1}])",
                     cp.distinct_observed_mt1, cp.chapman_n_hat, cp.seber_se, cp.ci95.0, cp.ci95.1
                 );
+                chapman_opt = Some(cp);
                 if input.is_none() {
+                    if let Some(jp) = json_out {
+                        let json = export_wildlife_markrecap_summary_json(
+                            "chapman_2sample",
+                            chapman_opt.as_ref(),
+                            None,
+                            None,
+                        );
+                        write_json_summary_file(&jp, &json, "wildlife-markrecap summary")?;
+                        println!("Wrote mark-recapture summary JSON -> {}", jp.display());
+                    }
                     return Ok(());
                 }
             }
@@ -204,7 +250,7 @@ pub fn run_wildlife_cli(args: WildlifeArgs) -> Result<(), String> {
                 );
             }
 
-            if closed.occasions_k >= 3 {
+            let cjs_opt = if closed.occasions_k >= 3 {
                 let cjs = estimate_cjs_apparent_survival(&hists)?;
                 println!("\n=== Cormack–Jolly–Seber (Lebreton et al. 1992) Open Survival ===");
                 println!(
@@ -218,6 +264,19 @@ pub fn run_wildlife_cli(args: WildlifeArgs) -> Result<(), String> {
                     cjs.p_ci95.0,
                     cjs.p_ci95.1
                 );
+                Some(cjs)
+            } else {
+                None
+            };
+            if let Some(jp) = json_out {
+                let json = export_wildlife_markrecap_summary_json(
+                    &dataset_label,
+                    chapman_opt.as_ref(),
+                    Some(&closed),
+                    cjs_opt.as_ref(),
+                );
+                write_json_summary_file(&jp, &json, "wildlife-markrecap summary")?;
+                println!("Wrote mark-recapture summary JSON -> {}", jp.display());
             }
             Ok(())
         }
@@ -227,6 +286,7 @@ pub fn run_wildlife_cli(args: WildlifeArgs) -> Result<(), String> {
             alpha,
             target_se,
             cost_ratio,
+            json_out,
         }) => {
             let plan = plan_occupancy_survey_effort(psi, p, alpha, target_se, cost_ratio)?;
             println!("=== MacKenzie & Royle (2005) Occupancy Survey Design ===");
@@ -249,6 +309,11 @@ pub fn run_wildlife_cli(args: WildlifeArgs) -> Result<(), String> {
                 plan.total_survey_visits,
                 plan.achieved_psi_se
             );
+            if let Some(jp) = json_out {
+                let json = export_wildlife_plan_summary_json("mackenzie_royle_2005", cost_ratio, &plan);
+                write_json_summary_file(&jp, &json, "wildlife-plan summary")?;
+                println!("Wrote survey-plan summary JSON -> {}", jp.display());
+            }
             Ok(())
         }
     }

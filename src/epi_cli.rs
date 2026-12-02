@@ -32,6 +32,10 @@ use crate::epi_power::{
     design_case_control_study, design_cohort_study, design_test_negative_study,
     render_power_curve_svg, render_rt_epidemic_svg, render_seir_trajectory_svg,
 };
+use crate::json_util::{
+    export_epi_bayes_summary_json, export_epi_power_summary_json, export_epi_rt_summary_json,
+    export_epi_seir_summary_json, write_json_summary_file,
+};
 
 #[derive(Debug, Args)]
 pub struct EpiArgs {
@@ -65,6 +69,9 @@ pub enum EpiSubcommand {
         /// Optional `.svg` plot output path.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+        /// Optional reproducible structured `.json` summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Run a 4th-order Runge-Kutta (`RK4`) `SIR` (`--incubation 0`) or `SEIR` compartmental sweep.
@@ -94,6 +101,9 @@ pub enum EpiSubcommand {
         /// Optional `.svg` trajectory plot output path.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+        /// Optional reproducible structured `.json` summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Sequential Bayesian diagnostic update (`PPV`, `NPV`, `LR+`, `LR-`) and optional Rogan-Gladen prevalence.
@@ -116,6 +126,9 @@ pub enum EpiSubcommand {
         /// Optional field survey total sample size for Rogan-Gladen true prevalence estimation.
         #[arg(long)]
         tested: Option<usize>,
+        /// Optional reproducible structured `.json` summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Sample-size & statistical power calculator for Cohort (`RR`), Case-Control (`OR`), and Test-Negative (`VE`) studies.
@@ -144,6 +157,9 @@ pub enum EpiSubcommand {
         /// Optional `.svg` power curve output path.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+        /// Optional reproducible structured `.json` summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -178,7 +194,12 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
             si_sd,
             window,
             svg_out,
+            json_out,
         }) => {
+            let dataset_label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_outbreak_incidence"));
             let inc = match input {
                 Some(p) => {
                     let raw = fs::read_to_string(&p)
@@ -215,6 +236,11 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", sp.display()))?;
                 eprintln!("Saved R_t epidemic SVG -> {}", sp.display());
             }
+            if let Some(jp) = json_out {
+                let json = export_epi_rt_summary_json(&dataset_label, &cfg, &pts);
+                write_json_summary_file(&jp, &json, "epi-rt summary")?;
+                eprintln!("Saved R_t summary JSON -> {}", jp.display());
+            }
             Ok(())
         }
         Some(EpiSubcommand::Seir {
@@ -227,6 +253,7 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
             npi_day,
             npi_reduction,
             svg_out,
+            json_out,
         }) => {
             let params = SeirParams {
                 population: pop,
@@ -261,6 +288,11 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", sp.display()))?;
                 println!("Saved SEIR trajectory SVG -> {}", sp.display());
             }
+            if let Some(jp) = json_out {
+                let json = export_epi_seir_summary_json("rk4_seir_sweep", &params, &sim);
+                write_json_summary_file(&jp, &json, "epi-seir summary")?;
+                println!("Saved SEIR summary JSON -> {}", jp.display());
+            }
             Ok(())
         }
         Some(EpiSubcommand::Bayes {
@@ -270,6 +302,7 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
             negative,
             positives,
             tested,
+            json_out,
         }) => {
             let step = DiagnosticStepInput {
                 assay_name: String::from("Primary Assay"),
@@ -298,7 +331,7 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
                 }
             );
 
-            if let (Some(pos), Some(tot)) = (positives, tested) {
+            let rg_opt = if let (Some(pos), Some(tot)) = (positives, tested) {
                 let rg = rogan_gladen_prevalence(pos, tot, se, sp)?;
                 println!("--- Rogan & Gladen (1978) Prevalence Adjustment ---");
                 println!(
@@ -311,6 +344,14 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
                     rg.true_ci95_clamped.0 * 100.0,
                     rg.true_ci95_clamped.1 * 100.0
                 );
+                Some(rg)
+            } else {
+                None
+            };
+            if let Some(jp) = json_out {
+                let json = export_epi_bayes_summary_json("primary_assay", out, rg_opt.as_ref());
+                write_json_summary_file(&jp, &json, "epi-bayes summary")?;
+                println!("Saved Bayes summary JSON -> {}", jp.display());
             }
             Ok(())
         }
@@ -323,6 +364,7 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
             power,
             positivity,
             svg_out,
+            json_out,
         }) => {
             let plan = match design.to_ascii_lowercase().as_str() {
                 "tnd" | "test-negative" | "ve" => {
@@ -362,6 +404,11 @@ pub fn run_epi_cli(args: EpiArgs) -> Result<(), String> {
                 fs::write(&sp, render_power_curve_svg(&plan))
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", sp.display()))?;
                 println!("Saved Power Curve SVG          -> {}", sp.display());
+            }
+            if let Some(jp) = json_out {
+                let json = export_epi_power_summary_json(&design, &plan);
+                write_json_summary_file(&jp, &json, "epi-power summary")?;
+                println!("Saved Power summary JSON       -> {}", jp.display());
             }
             Ok(())
         }

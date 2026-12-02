@@ -26,12 +26,21 @@ use std::fmt::Write as _;
 use crate::crispr_core::{CrisprGuideCandidate, CrisprNuclease};
 use crate::dwc_core::DwcDataset;
 use crate::edna_diversity::CommunityDiversityReport;
+use crate::epi_models::{
+    CoriRtConfig, DiagnosticStepResult, RoganGladenResult, RtEstimatePoint, SeirParams,
+    SeirSimulationResult,
+};
+use crate::epi_power::StudyPowerPlan;
 use crate::flux_leaf::{FvcbAciFit, FvcbLimitationState, LeafAciPoint};
 use crate::flux_stream::{StreamDoPoint, StreamMetabolismReport};
 use crate::kinetics_core::{GlobalInhibitionFit, MorrisonTightBindingFit};
 use crate::popgen_core::PopGenFastaReport;
 use crate::survival_core::{KaplanMeierCurve, LogRankTestResult};
 use crate::survival_tox::EcotoxLc50Report;
+use crate::wildlife_markrecap::{
+    ChapmanPetersenEstimate, CjsSurvivalReport, ClosedCaptureSuiteReport, ClosedPopulationEstimate,
+};
+use crate::wildlife_occupancy::{OccupancySuiteReport, OccupancySurveyPlan};
 
 /// Escapes reserved JSON string characters (`"`, `\`, control bytes) per RFC 8259.
 pub fn json_escape(raw: &str) -> String {
@@ -625,6 +634,433 @@ pub fn export_survival_lc50_summary_json(
         .to_json()
 }
 
+/// Exports a reproducible structured JSON summary for a Cori et al. (2013) `R_t` renewal run (`osabt epi rt`).
+pub fn export_epi_rt_summary_json(
+    dataset_label: &str,
+    config: &CoriRtConfig,
+    points: &[RtEstimatePoint],
+) -> String {
+    let valid: Vec<&RtEstimatePoint> = points.iter().filter(|p| p.rt_mean.is_some()).collect();
+    let peak_rt = valid
+        .iter()
+        .filter_map(|p| p.rt_mean)
+        .fold(f64::NAN, |acc, v| if acc.is_nan() { v } else { acc.max(v) });
+    let latest_rt = valid.last().and_then(|p| p.rt_mean);
+    let latest_prob_gt_1 = valid.last().and_then(|p| p.prob_rt_gt_1);
+    let days_high_growth = valid
+        .iter()
+        .filter(|p| p.prob_rt_gt_1.map_or(false, |pr| pr >= 0.95))
+        .count();
+
+    let fmt_opt_f64 = |v: Option<f64>| match v {
+        Some(x) => format_json_f64(x),
+        None => String::from("null"),
+    };
+
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-epi-rt/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"epi-rt\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    let _ = writeln!(out, "  \"day_count\": {},", points.len());
+    let _ = writeln!(out, "  \"estimated_day_count\": {},", valid.len());
+    let _ = writeln!(
+        out,
+        "  \"serial_interval_mean_days\": {},",
+        format_json_f64(config.serial_interval_mean)
+    );
+    let _ = writeln!(
+        out,
+        "  \"serial_interval_sd_days\": {},",
+        format_json_f64(config.serial_interval_sd)
+    );
+    let _ = writeln!(out, "  \"window_days\": {},", config.window_days);
+    let _ = writeln!(out, "  \"peak_rt_mean\": {},", format_json_f64(peak_rt));
+    let _ = writeln!(out, "  \"latest_rt_mean\": {},", fmt_opt_f64(latest_rt));
+    let _ = writeln!(
+        out,
+        "  \"latest_prob_rt_gt_1\": {},",
+        fmt_opt_f64(latest_prob_gt_1)
+    );
+    let _ = writeln!(out, "  \"days_prob_rt_gt_1_ge_95pct\": {},", days_high_growth);
+    let _ = writeln!(out, "  \"series\": [");
+    for (idx, p) in points.iter().enumerate() {
+        let comma = if idx + 1 < points.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"day\": {}, \"incidence\": {}, \"lambda_t\": {}, \"rt_mean\": {}, \"rt_median\": {}, \"ci95_low\": {}, \"ci95_high\": {}, \"prob_rt_gt_1\": {}}}{}",
+            p.day_index + 1,
+            format_json_f64(p.incidence),
+            format_json_f64(p.total_infectiousness_lambda),
+            fmt_opt_f64(p.rt_mean),
+            fmt_opt_f64(p.rt_median),
+            fmt_opt_f64(p.ci95_low),
+            fmt_opt_f64(p.ci95_high),
+            fmt_opt_f64(p.prob_rt_gt_1),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Exports a reproducible structured JSON summary for an RK4 `SIR`/`SEIR` sweep (`osabt epi seir`).
+pub fn export_epi_seir_summary_json(
+    dataset_label: &str,
+    params: &SeirParams,
+    sim: &SeirSimulationResult,
+) -> String {
+    let model_kind = if params.incubation_days > 0.0 {
+        "SEIR"
+    } else {
+        "SIR"
+    };
+    let mut summary = BatchRunSummary::new("epi-seir", dataset_label, sim.trajectory.len())
+        .with_metric("model", BatchMetricValue::Text(String::from(model_kind)))
+        .with_metric("population", BatchMetricValue::Float(params.population))
+        .with_metric("r0", BatchMetricValue::Float(params.r0))
+        .with_metric(
+            "incubation_days",
+            BatchMetricValue::Float(params.incubation_days),
+        )
+        .with_metric(
+            "infectious_days",
+            BatchMetricValue::Float(params.infectious_days),
+        )
+        .with_metric(
+            "initial_immune_fraction",
+            BatchMetricValue::Float(params.initial_immune_fraction),
+        )
+        .with_metric(
+            "herd_immunity_threshold",
+            BatchMetricValue::Float(sim.herd_immunity_threshold),
+        )
+        .with_metric(
+            "initial_effective_re",
+            BatchMetricValue::Float(sim.initial_effective_re),
+        )
+        .with_metric(
+            "peak_infectious",
+            BatchMetricValue::Float(sim.peak_infectious),
+        )
+        .with_metric("peak_day", BatchMetricValue::Float(sim.peak_day))
+        .with_metric(
+            "final_attack_fraction",
+            BatchMetricValue::Float(sim.final_attack_fraction),
+        )
+        .with_metric(
+            "total_infected_persons",
+            BatchMetricValue::Float(sim.total_infected_persons),
+        )
+        .with_metric(
+            "npi_reduction_fraction",
+            BatchMetricValue::Float(params.npi_reduction_fraction),
+        );
+    if let Some(npi_day) = params.npi_start_day {
+        summary = summary.with_metric("npi_start_day", BatchMetricValue::Float(npi_day));
+    }
+    summary.to_json()
+}
+
+/// Exports a reproducible structured JSON summary for Bayesian diagnostic & Rogan–Gladen analysis (`osabt epi bayes`).
+pub fn export_epi_bayes_summary_json(
+    dataset_label: &str,
+    step: &DiagnosticStepResult,
+    rogan_gladen: Option<&RoganGladenResult>,
+) -> String {
+    let mut summary = BatchRunSummary::new("epi-bayes", dataset_label, 1)
+        .with_metric(
+            "observed_positive",
+            BatchMetricValue::Bool(step.observed_positive),
+        )
+        .with_metric("pre_test_prob", BatchMetricValue::Float(step.pre_test_prob))
+        .with_metric(
+            "post_test_prob",
+            BatchMetricValue::Float(step.post_test_prob),
+        )
+        .with_metric("lr_plus", BatchMetricValue::Float(step.lr_plus))
+        .with_metric("lr_minus", BatchMetricValue::Float(step.lr_minus))
+        .with_metric("youden_j", BatchMetricValue::Float(step.youden_j))
+        .with_metric("stage_ppv", BatchMetricValue::Float(step.stage_ppv))
+        .with_metric("stage_npv", BatchMetricValue::Float(step.stage_npv));
+    if let Some(rg) = rogan_gladen {
+        summary = summary
+            .with_metric(
+                "rg_positive_count",
+                BatchMetricValue::Usize(rg.positive_count),
+            )
+            .with_metric("rg_sample_size", BatchMetricValue::Usize(rg.sample_size))
+            .with_metric(
+                "rg_apparent_prevalence",
+                BatchMetricValue::Float(rg.apparent_prevalence),
+            )
+            .with_metric(
+                "rg_true_prevalence",
+                BatchMetricValue::Float(rg.true_prevalence),
+            )
+            .with_metric(
+                "rg_true_ci95_lo",
+                BatchMetricValue::Float(rg.true_ci95_clamped.0),
+            )
+            .with_metric(
+                "rg_true_ci95_hi",
+                BatchMetricValue::Float(rg.true_ci95_clamped.1),
+            );
+    }
+    summary.to_json()
+}
+
+/// Exports a reproducible structured JSON summary for epidemiological study-power calculations (`osabt epi power`).
+pub fn export_epi_power_summary_json(dataset_label: &str, plan: &StudyPowerPlan) -> String {
+    let mut summary = BatchRunSummary::new("epi-power", dataset_label, plan.power_curve.len())
+        .with_metric("design", BatchMetricValue::Text(String::from(plan.kind.title())))
+        .with_metric(
+            "effect_label",
+            BatchMetricValue::Text(plan.effect_label.clone()),
+        )
+        .with_metric("p_group_0", BatchMetricValue::Float(plan.p_group_0))
+        .with_metric("p_group_1", BatchMetricValue::Float(plan.p_group_1))
+        .with_metric(
+            "allocation_ratio_k",
+            BatchMetricValue::Float(plan.allocation_ratio_k),
+        )
+        .with_metric(
+            "alpha_two_sided",
+            BatchMetricValue::Float(plan.alpha_two_sided),
+        )
+        .with_metric("target_power", BatchMetricValue::Float(plan.target_power))
+        .with_metric(
+            "n1_uncorrected",
+            BatchMetricValue::Usize(plan.n1_uncorrected),
+        )
+        .with_metric(
+            "n0_uncorrected",
+            BatchMetricValue::Usize(plan.n0_uncorrected),
+        )
+        .with_metric("n1_fleiss_cc", BatchMetricValue::Usize(plan.n1_fleiss_cc))
+        .with_metric("n0_fleiss_cc", BatchMetricValue::Usize(plan.n0_fleiss_cc))
+        .with_metric(
+            "total_fleiss_cc",
+            BatchMetricValue::Usize(plan.total_fleiss_cc),
+        );
+    if let Some(swabs) = plan.total_ari_swabs_needed {
+        summary = summary.with_metric("total_ari_swabs_needed", BatchMetricValue::Usize(swabs));
+    }
+    summary.to_json()
+}
+
+/// Exports a reproducible structured JSON summary for MacKenzie et al. (2002) occupancy modeling (`osabt wildlife occupancy`).
+pub fn export_wildlife_occupancy_summary_json(
+    dataset_label: &str,
+    report: &OccupancySuiteReport,
+) -> String {
+    let best_label = report
+        .models
+        .get(report.best_model_index)
+        .map_or("unknown", |m| m.model.label());
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-wildlife-occupancy/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"wildlife-occupancy\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    let _ = writeln!(out, "  \"num_sites\": {},", report.num_sites);
+    let _ = writeln!(out, "  \"max_occasions\": {},", report.max_occasions);
+    let _ = writeln!(
+        out,
+        "  \"naive_occupied_sites\": {},",
+        report.naive_occupied_sites
+    );
+    let _ = writeln!(
+        out,
+        "  \"naive_occupancy\": {},",
+        format_json_f64(report.naive_occupancy)
+    );
+    let _ = writeln!(
+        out,
+        "  \"finite_sample_occupied_est\": {},",
+        format_json_f64(report.finite_sample_occupied_est)
+    );
+    let _ = writeln!(out, "  \"best_model\": \"{}\",", json_escape(best_label));
+    let _ = writeln!(out, "  \"models\": [");
+    for (idx, m) in report.models.iter().enumerate() {
+        let comma = if idx + 1 < report.models.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"model\": \"{}\", \"psi_hat\": {}, \"psi_se\": {}, \"psi_ci95_lo\": {}, \"psi_ci95_hi\": {}, \"p_hat\": {}, \"p_se\": {}, \"p_ci95_lo\": {}, \"p_ci95_hi\": {}, \"covariate_logit_slope\": {}, \"log_likelihood\": {}, \"aicc\": {}, \"delta_aicc\": {}, \"akaike_weight\": {}}}{}",
+            json_escape(m.model.label()),
+            format_json_f64(m.psi_hat),
+            format_json_f64(m.psi_se),
+            format_json_f64(m.psi_ci95.0),
+            format_json_f64(m.psi_ci95.1),
+            format_json_f64(m.p_hat),
+            format_json_f64(m.p_se),
+            format_json_f64(m.p_ci95.0),
+            format_json_f64(m.p_ci95.1),
+            format_json_f64(m.covariate_logit_slope),
+            format_json_f64(m.log_likelihood),
+            format_json_f64(m.aicc),
+            format_json_f64(m.delta_aicc),
+            format_json_f64(m.akaike_weight),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+fn format_closed_est_json(est: &ClosedPopulationEstimate) -> String {
+    format!(
+        "{{\"model_name\": \"{}\", \"n_hat\": {}, \"se\": {}, \"ci95_lo\": {}, \"ci95_hi\": {}, \"mean_capture_p\": {}}}",
+        json_escape(&est.model_name),
+        format_json_f64(est.n_hat),
+        format_json_f64(est.se),
+        format_json_f64(est.ci95.0),
+        format_json_f64(est.ci95.1),
+        format_json_f64(est.mean_capture_p),
+    )
+}
+
+/// Exports a reproducible structured JSON summary for mark-recapture (`Chapman–Petersen`, `M0/Mt/Chao Mh/Schnabel`, `CJS`) (`osabt wildlife markrecap`).
+pub fn export_wildlife_markrecap_summary_json(
+    dataset_label: &str,
+    chapman: Option<&ChapmanPetersenEstimate>,
+    closed: Option<&ClosedCaptureSuiteReport>,
+    cjs: Option<&CjsSurvivalReport>,
+) -> String {
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-wildlife-markrecap/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"wildlife-markrecap\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    if let Some(cp) = chapman {
+        let _ = writeln!(
+            out,
+            "  \"chapman_petersen\": {{\"marked_sample_1\": {}, \"captured_sample_2\": {}, \"recaptured_r\": {}, \"distinct_observed_mt1\": {}, \"chapman_n_hat\": {}, \"seber_se\": {}, \"ci95_lo\": {}, \"ci95_hi\": {}}},",
+            cp.marked_sample_1,
+            cp.captured_sample_2,
+            cp.recaptured_r,
+            cp.distinct_observed_mt1,
+            format_json_f64(cp.chapman_n_hat),
+            format_json_f64(cp.seber_se),
+            format_json_f64(cp.ci95.0),
+            format_json_f64(cp.ci95.1),
+        );
+    } else {
+        let _ = writeln!(out, "  \"chapman_petersen\": null,");
+    }
+    if let Some(cl) = closed {
+        let _ = writeln!(out, "  \"closed_capture\": {{");
+        let _ = writeln!(
+            out,
+            "    \"distinct_individuals_mt1\": {},",
+            cl.distinct_individuals_mt1
+        );
+        let _ = writeln!(out, "    \"occasions_k\": {},", cl.occasions_k);
+        let _ = writeln!(out, "    \"total_captures\": {},", cl.total_captures);
+        let _ = writeln!(
+            out,
+            "    \"m0\": {},",
+            format_closed_est_json(&cl.m0_equal_catchability)
+        );
+        let _ = writeln!(
+            out,
+            "    \"mt\": {},",
+            format_closed_est_json(&cl.mt_darroch_time_varying)
+        );
+        let _ = writeln!(
+            out,
+            "    \"mh_chao\": {},",
+            format_closed_est_json(&cl.mh_chao1987_heterogeneity)
+        );
+        let _ = writeln!(
+            out,
+            "    \"schnabel\": {}",
+            format_closed_est_json(&cl.schnabel_multicensus)
+        );
+        let _ = writeln!(out, "  }},");
+    } else {
+        let _ = writeln!(out, "  \"closed_capture\": null,");
+    }
+    if let Some(c) = cjs {
+        let _ = writeln!(
+            out,
+            "  \"cjs_survival\": {{\"occasions_k\": {}, \"total_releases\": {}, \"total_recaptures\": {}, \"phi_hat\": {}, \"phi_se\": {}, \"phi_ci95_lo\": {}, \"phi_ci95_hi\": {}, \"p_hat\": {}, \"p_se\": {}, \"p_ci95_lo\": {}, \"p_ci95_hi\": {}, \"log_likelihood\": {}, \"aicc\": {}}}",
+            c.occasions_k,
+            c.total_releases,
+            c.total_recaptures,
+            format_json_f64(c.phi_hat),
+            format_json_f64(c.phi_se),
+            format_json_f64(c.phi_ci95.0),
+            format_json_f64(c.phi_ci95.1),
+            format_json_f64(c.p_hat),
+            format_json_f64(c.p_se),
+            format_json_f64(c.p_ci95.0),
+            format_json_f64(c.p_ci95.1),
+            format_json_f64(c.log_likelihood),
+            format_json_f64(c.aicc),
+        );
+    } else {
+        let _ = writeln!(out, "  \"cjs_survival\": null");
+    }
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Exports a reproducible structured JSON summary for MacKenzie & Royle (2005) survey-effort planning (`osabt wildlife plan`).
+pub fn export_wildlife_plan_summary_json(
+    dataset_label: &str,
+    cost_ratio: f64,
+    plan: &OccupancySurveyPlan,
+) -> String {
+    BatchRunSummary::new("wildlife-plan", dataset_label, plan.total_survey_visits)
+        .with_metric("assumed_psi", BatchMetricValue::Float(plan.assumed_psi))
+        .with_metric("assumed_p", BatchMetricValue::Float(plan.assumed_p))
+        .with_metric(
+            "target_false_absence_alpha",
+            BatchMetricValue::Float(plan.target_false_absence_alpha),
+        )
+        .with_metric("cost_ratio", BatchMetricValue::Float(cost_ratio))
+        .with_metric(
+            "min_visits_k_min",
+            BatchMetricValue::Usize(plan.min_visits_for_presence_certainty),
+        )
+        .with_metric(
+            "cumulative_detection_at_k_min",
+            BatchMetricValue::Float(plan.cumulative_detection_at_k_min),
+        )
+        .with_metric(
+            "optimal_k_for_precision",
+            BatchMetricValue::Usize(plan.optimal_k_for_precision),
+        )
+        .with_metric(
+            "required_sites_for_target_se",
+            BatchMetricValue::Usize(plan.required_sites_for_target_se),
+        )
+        .with_metric(
+            "achieved_psi_se",
+            BatchMetricValue::Float(plan.achieved_psi_se),
+        )
+        .with_metric(
+            "total_survey_visits",
+            BatchMetricValue::Usize(plan.total_survey_visits),
+        )
+        .to_json()
+}
+
 /// Writes a serialized JSON summary to `out`, creating parent directories when needed.
 pub fn write_json_summary_file(
     out: &std::path::Path,
@@ -841,5 +1277,148 @@ mod tests {
         let _ = std::fs::remove_file(&lc_out);
         assert!(lc_raw.contains("\"tool\": \"survival-lc50\""));
         assert!(lc_raw.contains("\"lc50\":"));
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn exports_epi_and_wildlife_cli_json_summaries() {
+        let tmp = std::env::temp_dir();
+
+        let rt_out = tmp.join("osabt_epi_rt_test.json");
+        let _ = std::fs::remove_file(&rt_out);
+        crate::epi_cli::run_epi_cli(crate::epi_cli::EpiArgs {
+            command: Some(crate::epi_cli::EpiSubcommand::Rt {
+                input: None,
+                si_mean: 4.7,
+                si_sd: 2.9,
+                window: 7,
+                svg_out: None,
+                json_out: Some(rt_out.clone()),
+            }),
+        })
+        .expect("epi rt --json-out should succeed");
+        let rt_raw = std::fs::read_to_string(&rt_out).expect("read epi rt json");
+        let _ = std::fs::remove_file(&rt_out);
+        assert!(rt_raw.contains("\"schema_version\": \"osabt-epi-rt/v1\""));
+        assert!(rt_raw.contains("\"peak_rt_mean\":"));
+        assert!(rt_raw.contains("\"series\": ["));
+
+        let seir_out = tmp.join("osabt_epi_seir_test.json");
+        let _ = std::fs::remove_file(&seir_out);
+        crate::epi_cli::run_epi_cli(crate::epi_cli::EpiArgs {
+            command: Some(crate::epi_cli::EpiSubcommand::Seir {
+                pop: 100_000.0,
+                r0: 2.8,
+                incubation: 3.5,
+                infectious: 5.0,
+                immune: 0.15,
+                days: 160,
+                npi_day: Some(35.0),
+                npi_reduction: 0.4,
+                svg_out: None,
+                json_out: Some(seir_out.clone()),
+            }),
+        })
+        .expect("epi seir --json-out should succeed");
+        let seir_raw = std::fs::read_to_string(&seir_out).expect("read epi seir json");
+        let _ = std::fs::remove_file(&seir_out);
+        assert!(seir_raw.contains("\"tool\": \"epi-seir\""));
+        assert!(seir_raw.contains("\"herd_immunity_threshold\":"));
+        assert!(seir_raw.contains("\"npi_start_day\": 35.000000"));
+
+        let bayes_out = tmp.join("osabt_epi_bayes_test.json");
+        let _ = std::fs::remove_file(&bayes_out);
+        crate::epi_cli::run_epi_cli(crate::epi_cli::EpiArgs {
+            command: Some(crate::epi_cli::EpiSubcommand::Bayes {
+                prior: 0.08,
+                se: 0.88,
+                sp: 0.985,
+                negative: false,
+                positives: Some(42),
+                tested: Some(400),
+                json_out: Some(bayes_out.clone()),
+            }),
+        })
+        .expect("epi bayes --json-out should succeed");
+        let bayes_raw = std::fs::read_to_string(&bayes_out).expect("read epi bayes json");
+        let _ = std::fs::remove_file(&bayes_out);
+        assert!(bayes_raw.contains("\"tool\": \"epi-bayes\""));
+        assert!(bayes_raw.contains("\"stage_ppv\":"));
+        assert!(bayes_raw.contains("\"rg_true_prevalence\":"));
+
+        let power_out = tmp.join("osabt_epi_power_test.json");
+        let _ = std::fs::remove_file(&power_out);
+        crate::epi_cli::run_epi_cli(crate::epi_cli::EpiArgs {
+            command: Some(crate::epi_cli::EpiSubcommand::Power {
+                design: String::from("tnd"),
+                p0: 0.50,
+                effect: 0.60,
+                ratio: 2.0,
+                alpha: 0.05,
+                power: 0.80,
+                positivity: Some(0.25),
+                svg_out: None,
+                json_out: Some(power_out.clone()),
+            }),
+        })
+        .expect("epi power --json-out should succeed");
+        let power_raw = std::fs::read_to_string(&power_out).expect("read epi power json");
+        let _ = std::fs::remove_file(&power_out);
+        assert!(power_raw.contains("\"tool\": \"epi-power\""));
+        assert!(power_raw.contains("\"total_fleiss_cc\":"));
+        assert!(power_raw.contains("\"total_ari_swabs_needed\":"));
+
+        let occ_out = tmp.join("osabt_wildlife_occ_test.json");
+        let _ = std::fs::remove_file(&occ_out);
+        crate::wildlife_cli::run_wildlife_cli(crate::wildlife_cli::WildlifeArgs {
+            command: Some(crate::wildlife_cli::WildlifeSubcommand::Occupancy {
+                input: None,
+                svg_out: None,
+                json_out: Some(occ_out.clone()),
+            }),
+        })
+        .expect("wildlife occupancy --json-out should succeed");
+        let occ_raw = std::fs::read_to_string(&occ_out).expect("read wildlife occ json");
+        let _ = std::fs::remove_file(&occ_out);
+        assert!(occ_raw.contains("\"schema_version\": \"osabt-wildlife-occupancy/v1\""));
+        assert!(occ_raw.contains("\"best_model\":"));
+        assert!(occ_raw.contains("\"models\": ["));
+
+        let mr_out = tmp.join("osabt_wildlife_mr_test.json");
+        let _ = std::fs::remove_file(&mr_out);
+        crate::wildlife_cli::run_wildlife_cli(crate::wildlife_cli::WildlifeArgs {
+            command: Some(crate::wildlife_cli::WildlifeSubcommand::Markrecap {
+                input: None,
+                marked: None,
+                captured: None,
+                recaptured: None,
+                json_out: Some(mr_out.clone()),
+            }),
+        })
+        .expect("wildlife markrecap --json-out should succeed");
+        let mr_raw = std::fs::read_to_string(&mr_out).expect("read wildlife mr json");
+        let _ = std::fs::remove_file(&mr_out);
+        assert!(mr_raw.contains("\"schema_version\": \"osabt-wildlife-markrecap/v1\""));
+        assert!(mr_raw.contains("\"closed_capture\": {"));
+        assert!(mr_raw.contains("\"cjs_survival\": {"));
+
+        let plan_out = tmp.join("osabt_wildlife_plan_test.json");
+        let _ = std::fs::remove_file(&plan_out);
+        crate::wildlife_cli::run_wildlife_cli(crate::wildlife_cli::WildlifeArgs {
+            command: Some(crate::wildlife_cli::WildlifeSubcommand::Plan {
+                psi: 0.55,
+                p: 0.40,
+                alpha: 0.05,
+                target_se: 0.06,
+                cost_ratio: 2.0,
+                json_out: Some(plan_out.clone()),
+            }),
+        })
+        .expect("wildlife plan --json-out should succeed");
+        let plan_raw = std::fs::read_to_string(&plan_out).expect("read wildlife plan json");
+        let _ = std::fs::remove_file(&plan_out);
+        assert!(plan_raw.contains("\"tool\": \"wildlife-plan\""));
+        assert!(plan_raw.contains("\"optimal_k_for_precision\":"));
+        assert!(plan_raw.contains("\"required_sites_for_target_se\":"));
     }
 }
