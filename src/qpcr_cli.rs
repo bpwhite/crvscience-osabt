@@ -29,6 +29,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
+use crate::json_util::{
+    export_qpcr_efficiency_summary_json, export_qpcr_melt_summary_json,
+    export_qpcr_miqe_summary_json, export_qpcr_quantify_summary_json, write_json_summary_file,
+};
 use crate::qpcr_core::{
     analyze_qpcr_experiment, demo_qpcr_heatshock_plate_csv, parse_qpcr_table,
     render_qpcr_expression_svg, QpcrReactionWell,
@@ -82,6 +86,10 @@ pub enum QpcrSubcommand {
         /// Optional path to export `.svg` fold-change comparison figure.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+
+        /// Optional path to export structured JSON quantification summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Fit log10 serial-dilution standard curves (`E = 10^(-1/slope)`) and rank `geNorm` reference stability `M`.
@@ -93,6 +101,10 @@ pub enum QpcrSubcommand {
         /// Comma-separated candidate housekeeping genes for `geNorm` ranking.
         #[arg(long, default_value = "ACTB,GAPDH,B2M")]
         candidates: String,
+
+        /// Optional path to export structured JSON standard-curve & geNorm summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Call `-dF/dT` SYBR Green melting peaks and audit primer-dimer artifacts (Ririe, Rasmussen & Wittwer 1997).
@@ -108,6 +120,10 @@ pub enum QpcrSubcommand {
         /// Optional path to write `.svg` `-dF/dT` dissociation curve figure.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+
+        /// Optional path to export structured JSON melt-curve summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Run automated Bustin et al. (2009) MIQE quality-control checklist on a qPCR dataset.
@@ -123,6 +139,10 @@ pub enum QpcrSubcommand {
         /// Calibrator condition group name.
         #[arg(long, default_value = "Control")]
         calibrator: String,
+
+        /// Optional path to export structured JSON MIQE compliance checklist summary.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -146,7 +166,12 @@ pub fn run_qpcr_cli(args: QpcrArgs) -> Result<(), String> {
             refs,
             calibrator,
             svg_out,
+            json_out,
         }) => {
+            let dataset_label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_qpcr_heatshock_plate"));
             let wells = load_or_demo_wells(input.as_ref())?;
             let ref_list = split_csv_genes(&refs);
             let rep = analyze_qpcr_experiment(&wells, &ref_list, &calibrator)?;
@@ -180,9 +205,22 @@ pub fn run_qpcr_cli(args: QpcrArgs) -> Result<(), String> {
                 })?;
                 println!("Wrote Expression SVG -> {}", out.display());
             }
+            if let Some(jp) = json_out {
+                let json = export_qpcr_quantify_summary_json(&dataset_label, &rep);
+                write_json_summary_file(&jp, &json, "qPCR quantify")?;
+                println!("Wrote Quantification JSON -> {}", jp.display());
+            }
             Ok(())
         }
-        Some(QpcrSubcommand::Efficiency { input, candidates }) => {
+        Some(QpcrSubcommand::Efficiency {
+            input,
+            candidates,
+            json_out,
+        }) => {
+            let dataset_label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_qpcr_heatshock_plate"));
             let wells = load_or_demo_wells(input.as_ref())?;
             let cand_list = split_csv_genes(&candidates);
             let rep = analyze_qpcr_experiment(&wells, &cand_list[..cand_list.len().min(2)], "Control")?;
@@ -209,13 +247,23 @@ pub fn run_qpcr_cli(args: QpcrArgs) -> Result<(), String> {
                     if g.stable_pass { "STABLE" } else { "UNSTABLE" }
                 );
             }
+            if let Some(jp) = json_out {
+                let json = export_qpcr_efficiency_summary_json(&dataset_label, &rep);
+                write_json_summary_file(&jp, &json, "qPCR efficiency")?;
+                println!("Wrote Efficiency JSON -> {}", jp.display());
+            }
             Ok(())
         }
         Some(QpcrSubcommand::Melt {
             melt,
             dimer_cutoff_c,
             svg_out,
+            json_out,
         }) => {
+            let dataset_label = melt
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_sybr_melt_traces"));
             let traces = load_or_demo_melt(melt.as_ref())?;
             let results: Vec<_> = traces
                 .iter()
@@ -243,13 +291,23 @@ pub fn run_qpcr_cli(args: QpcrArgs) -> Result<(), String> {
                     .map_err(|e| format!("Failed writing melt SVG '{}': {e}", out.display()))?;
                 println!("Wrote Melt-Curve SVG -> {}", out.display());
             }
+            if let Some(jp) = json_out {
+                let json = export_qpcr_melt_summary_json(&dataset_label, dimer_cutoff_c, &results);
+                write_json_summary_file(&jp, &json, "qPCR melt")?;
+                println!("Wrote Melt-Curve JSON -> {}", jp.display());
+            }
             Ok(())
         }
         Some(QpcrSubcommand::Miqe {
             input,
             refs,
             calibrator,
+            json_out,
         }) => {
+            let dataset_label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_qpcr_heatshock_plate"));
             let wells = load_or_demo_wells(input.as_ref())?;
             let rep = analyze_qpcr_experiment(&wells, &split_csv_genes(&refs), &calibrator)?;
             println!("=== Bustin et al. (2009) Automated MIQE Compliance Checklist ===");
@@ -261,6 +319,11 @@ pub fn run_qpcr_cli(args: QpcrArgs) -> Result<(), String> {
                     chk.subject,
                     chk.detail
                 );
+            }
+            if let Some(jp) = json_out {
+                let json = export_qpcr_miqe_summary_json(&dataset_label, &rep);
+                write_json_summary_file(&jp, &json, "qPCR MIQE")?;
+                println!("Wrote MIQE JSON -> {}", jp.display());
             }
             Ok(())
         }

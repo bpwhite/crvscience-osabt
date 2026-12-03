@@ -25,6 +25,8 @@ use std::fmt::Write as _;
 
 use crate::crispr_core::{CrisprGuideCandidate, CrisprNuclease};
 use crate::dwc_core::DwcDataset;
+use crate::ecosound_dsp::{EcoacousticIndices, WavRecording};
+use crate::ecosound_slicer::{BioacousticCallEvent, CallSlicerConfig};
 use crate::edna_diversity::CommunityDiversityReport;
 use crate::epi_models::{
     CoriRtConfig, DiagnosticStepResult, RoganGladenResult, RtEstimatePoint, SeirParams,
@@ -34,7 +36,10 @@ use crate::epi_power::StudyPowerPlan;
 use crate::flux_leaf::{FvcbAciFit, FvcbLimitationState, LeafAciPoint};
 use crate::flux_stream::{StreamDoPoint, StreamMetabolismReport};
 use crate::kinetics_core::{GlobalInhibitionFit, MorrisonTightBindingFit};
+use crate::plate_curve::{FourParamLogisticFit, PlateAssayQc};
 use crate::popgen_core::PopGenFastaReport;
+use crate::qpcr_core::{MiqeFlagSeverity, QpcrDatasetAnalysis};
+use crate::qpcr_melt::MeltCurveResult;
 use crate::survival_core::{KaplanMeierCurve, LogRankTestResult};
 use crate::survival_tox::EcotoxLc50Report;
 use crate::wildlife_markrecap::{
@@ -1061,6 +1066,417 @@ pub fn export_wildlife_plan_summary_json(
         .to_json()
 }
 
+/// Exports a reproducible structured JSON summary for Sebaugh (2011) 4PL dose-response fits (`osabt plate fit`).
+pub fn export_plate_fit_summary_json(
+    dataset_label: &str,
+    fits: &[FourParamLogisticFit],
+) -> String {
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-plate-fit/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"plate-fit\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    let _ = writeln!(out, "  \"compound_count\": {},", fits.len());
+    let _ = writeln!(out, "  \"fits\": [");
+    for (idx, f) in fits.iter().enumerate() {
+        let comma = if idx + 1 < fits.len() { "," } else { "" };
+        let abs_str = match f.absolute_ic50_nm {
+            Some(v) => format_json_f64(v),
+            None => String::from("null"),
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"compound\": \"{}\", \"n_points\": {}, \"bottom\": {}, \"top\": {}, \"log10_ec50\": {}, \"relative_ec50_nm\": {}, \"relative_ec50_ci95_lo_nm\": {}, \"relative_ec50_ci95_hi_nm\": {}, \"absolute_ic50_nm\": {}, \"ec90_nm\": {}, \"hill_slope\": {}, \"hill_se\": {}, \"r_squared\": {}, \"residual_se\": {}}}{}",
+            json_escape(&f.compound_name),
+            f.n_points,
+            format_json_f64(f.bottom),
+            format_json_f64(f.top),
+            format_json_f64(f.log10_ec50),
+            format_json_f64(f.relative_ec50_nm),
+            format_json_f64(f.relative_ec50_ci95_nm.0),
+            format_json_f64(f.relative_ec50_ci95_nm.1),
+            abs_str,
+            format_json_f64(f.ec90_nm),
+            format_json_f64(f.hill_slope),
+            format_json_f64(f.hill_se),
+            format_json_f64(f.r_squared),
+            format_json_f64(f.residual_se),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Exports a reproducible structured JSON summary for Zhang et al. (1999) microplate QC (`osabt plate qc`).
+pub fn export_plate_qc_summary_json(dataset_label: &str, qc: &PlateAssayQc) -> String {
+    BatchRunSummary::new("plate-qc", dataset_label, qc.neg_ctrl_n + qc.pos_ctrl_n)
+        .with_metric(
+            "quality_grade",
+            BatchMetricValue::Text(String::from(qc.quality_grade)),
+        )
+        .with_metric("z_prime_factor", BatchMetricValue::Float(qc.z_prime_factor))
+        .with_metric("ssmd", BatchMetricValue::Float(qc.ssmd))
+        .with_metric(
+            "signal_to_background",
+            BatchMetricValue::Float(qc.signal_to_background),
+        )
+        .with_metric("neg_ctrl_n", BatchMetricValue::Usize(qc.neg_ctrl_n))
+        .with_metric("neg_mean", BatchMetricValue::Float(qc.neg_mean))
+        .with_metric("neg_sd", BatchMetricValue::Float(qc.neg_sd))
+        .with_metric("neg_cv_pct", BatchMetricValue::Float(qc.neg_cv_pct))
+        .with_metric("pos_ctrl_n", BatchMetricValue::Usize(qc.pos_ctrl_n))
+        .with_metric("pos_mean", BatchMetricValue::Float(qc.pos_mean))
+        .with_metric("pos_sd", BatchMetricValue::Float(qc.pos_sd))
+        .with_metric("pos_cv_pct", BatchMetricValue::Float(qc.pos_cv_pct))
+        .to_json()
+}
+
+/// Exports a reproducible structured JSON summary for RT-qPCR relative expression (`osabt qpcr quantify`).
+pub fn export_qpcr_quantify_summary_json(
+    dataset_label: &str,
+    report: &QpcrDatasetAnalysis,
+) -> String {
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-qpcr-quantify/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"qpcr-quantify\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    let _ = writeln!(
+        out,
+        "  \"calibrator_group\": \"{}\",",
+        json_escape(&report.calibrator_group)
+    );
+    let refs_json: Vec<String> = report
+        .reference_genes_used
+        .iter()
+        .map(|r| format!("\"{}\"", json_escape(r)))
+        .collect();
+    let _ = writeln!(out, "  \"reference_genes\": [{}],", refs_json.join(", "));
+    let _ = writeln!(
+        out,
+        "  \"comparison_count\": {},",
+        report.group_comparisons.len()
+    );
+    let _ = writeln!(out, "  \"comparisons\": [");
+    for (idx, c) in report.group_comparisons.iter().enumerate() {
+        let comma = if idx + 1 < report.group_comparisons.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"target_gene\": \"{}\", \"treatment_group\": \"{}\", \"calibrator_group\": \"{}\", \"n_treatment_bio\": {}, \"n_calibrator_bio\": {}, \"fold_change_qbase\": {}, \"fold_change_ci95_lo\": {}, \"fold_change_ci95_hi\": {}, \"log2_fold_change\": {}, \"log2_fc_se\": {}, \"pfaffl_ratio\": {}, \"livak_ratio\": {}, \"welch_t_stat\": {}, \"p_value_two_sided\": {}}}{}",
+            json_escape(&c.target_gene),
+            json_escape(&c.treatment_group),
+            json_escape(&c.calibrator_group),
+            c.n_treatment_bio,
+            c.n_calibrator_bio,
+            format_json_f64(c.fold_change_qbase),
+            format_json_f64(c.fold_change_ci95.0),
+            format_json_f64(c.fold_change_ci95.1),
+            format_json_f64(c.log2_fold_change),
+            format_json_f64(c.log2_fc_se),
+            format_json_f64(c.pfaffl_ratio),
+            format_json_f64(c.livak_ratio),
+            format_json_f64(c.welch_t_stat),
+            format_json_f64(c.p_value_two_sided),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Exports a reproducible structured JSON summary for qPCR standard curves & geNorm stability (`osabt qpcr efficiency`).
+pub fn export_qpcr_efficiency_summary_json(
+    dataset_label: &str,
+    report: &QpcrDatasetAnalysis,
+) -> String {
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-qpcr-efficiency/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"qpcr-efficiency\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    let _ = writeln!(out, "  \"standard_curves\": [");
+    for (idx, sc) in report.standard_curves.iter().enumerate() {
+        let comma = if idx + 1 < report.standard_curves.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"target_gene\": \"{}\", \"n_points\": {}, \"slope\": {}, \"intercept_cq\": {}, \"r_squared\": {}, \"amplification_factor_e\": {}, \"efficiency_pct\": {}, \"miqe_pass\": {}}}{}",
+            json_escape(&sc.target_gene),
+            sc.n_points,
+            format_json_f64(sc.slope),
+            format_json_f64(sc.intercept_cq),
+            format_json_f64(sc.r_squared),
+            format_json_f64(sc.amplification_factor_e),
+            format_json_f64(sc.efficiency_pct),
+            sc.miqe_pass,
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ],");
+    let _ = writeln!(out, "  \"genorm_rankings\": [");
+    for (idx, g) in report.genorm_rankings.iter().enumerate() {
+        let comma = if idx + 1 < report.genorm_rankings.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"gene_name\": \"{}\", \"stability_m\": {}, \"stable_pass\": {}}}{}",
+            json_escape(&g.gene_name),
+            format_json_f64(g.stability_m),
+            g.stable_pass,
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Exports a reproducible structured JSON summary for SYBR melt-curve peak calls (`osabt qpcr melt`).
+pub fn export_qpcr_melt_summary_json(
+    dataset_label: &str,
+    dimer_cutoff_c: f64,
+    results: &[MeltCurveResult],
+) -> String {
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-qpcr-melt/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"qpcr-melt\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    let _ = writeln!(
+        out,
+        "  \"dimer_cutoff_c\": {},",
+        format_json_f64(dimer_cutoff_c)
+    );
+    let _ = writeln!(out, "  \"well_count\": {},", results.len());
+    let _ = writeln!(out, "  \"wells\": [");
+    for (idx, r) in results.iter().enumerate() {
+        let comma = if idx + 1 < results.len() { "," } else { "" };
+        let tm_str = match r.primary_tm_c {
+            Some(v) => format_json_f64(v),
+            None => String::from("null"),
+        };
+        let dimer_count = r.peaks.iter().filter(|p| p.is_primer_dimer_suspect).count();
+        let _ = writeln!(
+            out,
+            "    {{\"well_id\": \"{}\", \"sample_id\": \"{}\", \"target_gene\": \"{}\", \"primary_tm_c\": {}, \"peak_count\": {}, \"primer_dimer_peak_count\": {}, \"specificity_status\": \"{}\"}}{}",
+            json_escape(&r.well_id),
+            json_escape(&r.sample_id),
+            json_escape(&r.target_gene),
+            tm_str,
+            r.peaks.len(),
+            dimer_count,
+            json_escape(r.specificity_status),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Exports a reproducible structured JSON summary for Bustin et al. (2009) MIQE compliance (`osabt qpcr miqe`).
+pub fn export_qpcr_miqe_summary_json(
+    dataset_label: &str,
+    report: &QpcrDatasetAnalysis,
+) -> String {
+    let pass_count = report
+        .miqe_checks
+        .iter()
+        .filter(|c| c.severity == MiqeFlagSeverity::Pass)
+        .count();
+    let warn_count = report
+        .miqe_checks
+        .iter()
+        .filter(|c| c.severity == MiqeFlagSeverity::Warning)
+        .count();
+    let fail_count = report
+        .miqe_checks
+        .iter()
+        .filter(|c| c.severity == MiqeFlagSeverity::Fail)
+        .count();
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-qpcr-miqe/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"qpcr-miqe\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    let _ = writeln!(out, "  \"pass_count\": {},", pass_count);
+    let _ = writeln!(out, "  \"warning_count\": {},", warn_count);
+    let _ = writeln!(out, "  \"fail_count\": {},", fail_count);
+    let _ = writeln!(out, "  \"checks\": [");
+    for (idx, chk) in report.miqe_checks.iter().enumerate() {
+        let comma = if idx + 1 < report.miqe_checks.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"severity\": \"{}\", \"category\": \"{}\", \"subject\": \"{}\", \"detail\": \"{}\"}}{}",
+            json_escape(chk.severity.label()),
+            json_escape(chk.category),
+            json_escape(&chk.subject),
+            json_escape(&chk.detail),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Exports a reproducible structured JSON summary for soundscape biodiversity indices (`osabt ecosound indices`).
+pub fn export_ecosound_indices_summary_json(
+    dataset_label: &str,
+    rec: &WavRecording,
+    idx: &EcoacousticIndices,
+    anthro_band_hz: (f64, f64),
+    bio_band_hz: (f64, f64),
+) -> String {
+    BatchRunSummary::new("ecosound-indices", dataset_label, rec.samples_mono.len())
+        .with_metric("recording_title", BatchMetricValue::Text(rec.title.clone()))
+        .with_metric(
+            "duration_seconds",
+            BatchMetricValue::Float(idx.duration_seconds),
+        )
+        .with_metric(
+            "sample_rate_hz",
+            BatchMetricValue::Usize(idx.sample_rate_hz as usize),
+        )
+        .with_metric("channels", BatchMetricValue::Usize(rec.channels as usize))
+        .with_metric("anthro_min_hz", BatchMetricValue::Float(anthro_band_hz.0))
+        .with_metric("anthro_max_hz", BatchMetricValue::Float(anthro_band_hz.1))
+        .with_metric("bio_min_hz", BatchMetricValue::Float(bio_band_hz.0))
+        .with_metric("bio_max_hz", BatchMetricValue::Float(bio_band_hz.1))
+        .with_metric("aci_total", BatchMetricValue::Float(idx.aci_total))
+        .with_metric(
+            "aci_per_minute",
+            BatchMetricValue::Float(idx.aci_per_minute),
+        )
+        .with_metric("ndsi", BatchMetricValue::Float(idx.ndsi))
+        .with_metric(
+            "anthrophony_psd",
+            BatchMetricValue::Float(idx.anthrophony_psd),
+        )
+        .with_metric("biophony_psd", BatchMetricValue::Float(idx.biophony_psd))
+        .with_metric(
+            "temporal_entropy_ht",
+            BatchMetricValue::Float(idx.temporal_entropy_ht),
+        )
+        .with_metric(
+            "spectral_entropy_hf",
+            BatchMetricValue::Float(idx.spectral_entropy_hf),
+        )
+        .with_metric(
+            "acoustic_entropy_h",
+            BatchMetricValue::Float(idx.acoustic_entropy_h),
+        )
+        .with_metric("adi_shannon", BatchMetricValue::Float(idx.adi_shannon))
+        .with_metric("aei_gini", BatchMetricValue::Float(idx.aei_gini))
+        .to_json()
+}
+
+/// Exports a reproducible structured JSON summary for bioacoustic call detections (`osabt ecosound slice`).
+pub fn export_ecosound_slice_summary_json(
+    dataset_label: &str,
+    rec: &WavRecording,
+    cfg: &CallSlicerConfig,
+    events: &[BioacousticCallEvent],
+) -> String {
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"osabt-ecosound-slice/v1\",");
+    let _ = writeln!(out, "  \"tool\": \"ecosound-slice\",");
+    let _ = writeln!(
+        out,
+        "  \"dataset_label\": \"{}\",",
+        json_escape(dataset_label)
+    );
+    let _ = writeln!(
+        out,
+        "  \"recording_title\": \"{}\",",
+        json_escape(&rec.title)
+    );
+    let _ = writeln!(out, "  \"sample_rate_hz\": {},", rec.sample_rate_hz);
+    let _ = writeln!(
+        out,
+        "  \"duration_seconds\": {},",
+        format_json_f64(rec.duration_seconds())
+    );
+    let _ = writeln!(
+        out,
+        "  \"low_freq_hz\": {},",
+        format_json_f64(cfg.low_freq_hz)
+    );
+    let _ = writeln!(
+        out,
+        "  \"high_freq_hz\": {},",
+        format_json_f64(cfg.high_freq_hz)
+    );
+    let _ = writeln!(
+        out,
+        "  \"snr_threshold_db\": {},",
+        format_json_f64(cfg.snr_threshold_db)
+    );
+    let _ = writeln!(out, "  \"event_count\": {},", events.len());
+    let _ = writeln!(out, "  \"events\": [");
+    for (idx, ev) in events.iter().enumerate() {
+        let comma = if idx + 1 < events.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"selection_id\": {}, \"begin_time_s\": {}, \"end_time_s\": {}, \"duration_ms\": {}, \"low_freq_hz\": {}, \"high_freq_hz\": {}, \"peak_freq_hz\": {}, \"spectral_centroid_hz\": {}, \"peak_dbfs\": {}, \"snr_db\": {}, \"fm_slope_hz_per_s\": {}, \"annotation\": \"{}\"}}{}",
+            ev.selection_id,
+            format_json_f64(ev.begin_time_s),
+            format_json_f64(ev.end_time_s),
+            format_json_f64(ev.duration_ms),
+            format_json_f64(ev.low_freq_hz),
+            format_json_f64(ev.high_freq_hz),
+            format_json_f64(ev.peak_freq_hz),
+            format_json_f64(ev.spectral_centroid_hz),
+            format_json_f64(ev.peak_dbfs),
+            format_json_f64(ev.snr_db),
+            format_json_f64(ev.fm_slope_hz_per_s),
+            json_escape(&ev.annotation),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
 /// Writes a serialized JSON summary to `out`, creating parent directories when needed.
 pub fn write_json_summary_file(
     out: &std::path::Path,
@@ -1420,5 +1836,161 @@ mod tests {
         assert!(plan_raw.contains("\"tool\": \"wildlife-plan\""));
         assert!(plan_raw.contains("\"optimal_k_for_precision\":"));
         assert!(plan_raw.contains("\"required_sites_for_target_se\":"));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn plate_qpcr_and_ecosound_cli_json_out_writes_summaries() {
+        let tmp = std::env::temp_dir();
+
+        // 1. plate fit --json-out
+        let pf_out = tmp.join("osabt_plate_fit_test.json");
+        let _ = std::fs::remove_file(&pf_out);
+        crate::plate_cli::run_plate_cli(crate::plate_cli::PlateArgs {
+            command: Some(crate::plate_cli::PlateSubcommand::Fit {
+                input: None,
+                svg_out: None,
+                json_out: Some(pf_out.clone()),
+            }),
+        })
+        .expect("plate fit --json-out should succeed");
+        let pf_raw = std::fs::read_to_string(&pf_out).expect("read plate fit json");
+        let _ = std::fs::remove_file(&pf_out);
+        assert!(pf_raw.contains("\"schema_version\": \"osabt-plate-fit/v1\""));
+        assert!(pf_raw.contains("\"relative_ec50_nm\":"));
+
+        // 2. plate qc --json-out
+        let pq_out = tmp.join("osabt_plate_qc_test.json");
+        let _ = std::fs::remove_file(&pq_out);
+        crate::plate_cli::run_plate_cli(crate::plate_cli::PlateArgs {
+            command: Some(crate::plate_cli::PlateSubcommand::Qc {
+                heatmap_svg: None,
+                json_out: Some(pq_out.clone()),
+            }),
+        })
+        .expect("plate qc --json-out should succeed");
+        let pq_raw = std::fs::read_to_string(&pq_out).expect("read plate qc json");
+        let _ = std::fs::remove_file(&pq_out);
+        assert!(pq_raw.contains("\"tool\": \"plate-qc\""));
+        assert!(pq_raw.contains("\"z_prime_factor\":"));
+        assert!(pq_raw.contains("\"ssmd\":"));
+
+        // 3. qpcr quantify --json-out
+        let qq_out = tmp.join("osabt_qpcr_quantify_test.json");
+        let _ = std::fs::remove_file(&qq_out);
+        crate::qpcr_cli::run_qpcr_cli(crate::qpcr_cli::QpcrArgs {
+            command: Some(crate::qpcr_cli::QpcrSubcommand::Quantify {
+                input: None,
+                refs: String::from("ACTB,GAPDH"),
+                calibrator: String::from("Control"),
+                svg_out: None,
+                json_out: Some(qq_out.clone()),
+            }),
+        })
+        .expect("qpcr quantify --json-out should succeed");
+        let qq_raw = std::fs::read_to_string(&qq_out).expect("read qpcr quantify json");
+        let _ = std::fs::remove_file(&qq_out);
+        assert!(qq_raw.contains("\"schema_version\": \"osabt-qpcr-quantify/v1\""));
+        assert!(qq_raw.contains("\"fold_change_qbase\":"));
+
+        // 4. qpcr efficiency --json-out
+        let qe_out = tmp.join("osabt_qpcr_eff_test.json");
+        let _ = std::fs::remove_file(&qe_out);
+        crate::qpcr_cli::run_qpcr_cli(crate::qpcr_cli::QpcrArgs {
+            command: Some(crate::qpcr_cli::QpcrSubcommand::Efficiency {
+                input: None,
+                candidates: String::from("ACTB,GAPDH,B2M"),
+                json_out: Some(qe_out.clone()),
+            }),
+        })
+        .expect("qpcr efficiency --json-out should succeed");
+        let qe_raw = std::fs::read_to_string(&qe_out).expect("read qpcr efficiency json");
+        let _ = std::fs::remove_file(&qe_out);
+        assert!(qe_raw.contains("\"schema_version\": \"osabt-qpcr-efficiency/v1\""));
+        assert!(qe_raw.contains("\"standard_curves\": ["));
+        assert!(qe_raw.contains("\"genorm_rankings\": ["));
+
+        // 5. qpcr melt --json-out
+        let qm_out = tmp.join("osabt_qpcr_melt_test.json");
+        let _ = std::fs::remove_file(&qm_out);
+        crate::qpcr_cli::run_qpcr_cli(crate::qpcr_cli::QpcrArgs {
+            command: Some(crate::qpcr_cli::QpcrSubcommand::Melt {
+                melt: None,
+                dimer_cutoff_c: 77.5,
+                svg_out: None,
+                json_out: Some(qm_out.clone()),
+            }),
+        })
+        .expect("qpcr melt --json-out should succeed");
+        let qm_raw = std::fs::read_to_string(&qm_out).expect("read qpcr melt json");
+        let _ = std::fs::remove_file(&qm_out);
+        assert!(qm_raw.contains("\"schema_version\": \"osabt-qpcr-melt/v1\""));
+        assert!(qm_raw.contains("\"primary_tm_c\":"));
+
+        // 6. qpcr miqe --json-out
+        let qmiqe_out = tmp.join("osabt_qpcr_miqe_test.json");
+        let _ = std::fs::remove_file(&qmiqe_out);
+        crate::qpcr_cli::run_qpcr_cli(crate::qpcr_cli::QpcrArgs {
+            command: Some(crate::qpcr_cli::QpcrSubcommand::Miqe {
+                input: None,
+                refs: String::from("ACTB,GAPDH"),
+                calibrator: String::from("Control"),
+                json_out: Some(qmiqe_out.clone()),
+            }),
+        })
+        .expect("qpcr miqe --json-out should succeed");
+        let qmiqe_raw = std::fs::read_to_string(&qmiqe_out).expect("read qpcr miqe json");
+        let _ = std::fs::remove_file(&qmiqe_out);
+        assert!(qmiqe_raw.contains("\"schema_version\": \"osabt-qpcr-miqe/v1\""));
+        assert!(qmiqe_raw.contains("\"pass_count\":"));
+
+        // 7. ecosound indices --json-out
+        let ei_out = tmp.join("osabt_ecosound_indices_test.json");
+        let _ = std::fs::remove_file(&ei_out);
+        crate::ecosound_cli::run_ecosound_cli(crate::ecosound_cli::EcosoundArgs {
+            command: Some(crate::ecosound_cli::EcosoundSubcommand::Indices {
+                wav: None,
+                ultrasonic: false,
+                fft_size: 1024,
+                anthro_min_hz: 1_000.0,
+                anthro_max_hz: 2_000.0,
+                bio_min_hz: 2_000.0,
+                bio_max_hz: 11_000.0,
+                json_out: Some(ei_out.clone()),
+            }),
+        })
+        .expect("ecosound indices --json-out should succeed");
+        let ei_raw = std::fs::read_to_string(&ei_out).expect("read ecosound indices json");
+        let _ = std::fs::remove_file(&ei_out);
+        assert!(ei_raw.contains("\"tool\": \"ecosound-indices\""));
+        assert!(ei_raw.contains("\"aci_total\":"));
+        assert!(ei_raw.contains("\"ndsi\":"));
+
+        // 8. ecosound slice --json-out
+        let es_out = tmp.join("osabt_ecosound_slice_test.json");
+        let _ = std::fs::remove_file(&es_out);
+        crate::ecosound_cli::run_ecosound_cli(crate::ecosound_cli::EcosoundArgs {
+            command: Some(crate::ecosound_cli::EcosoundSubcommand::Slice {
+                wav: None,
+                ultrasonic: false,
+                low_hz: 1_800.0,
+                high_hz: 8_000.0,
+                snr_db: 12.0,
+                min_ms: 100.0,
+                merge_gap_ms: 95.0,
+                bandpass: false,
+                species: String::from("Target Vocalization"),
+                clips_dir: None,
+                raven_out: None,
+                svg_out: None,
+                palette: crate::ecosound_cli::CliPalette::Magma,
+                json_out: Some(es_out.clone()),
+            }),
+        })
+        .expect("ecosound slice --json-out should succeed");
+        let es_raw = std::fs::read_to_string(&es_out).expect("read ecosound slice json");
+        let _ = std::fs::remove_file(&es_out);
+        assert!(es_raw.contains("\"schema_version\": \"osabt-ecosound-slice/v1\""));
+        assert!(es_raw.contains("\"event_count\":"));
     }
 }

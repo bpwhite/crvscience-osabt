@@ -37,6 +37,10 @@ use crate::ecosound_slicer::{
     detect_calls_in_band, export_raven_selection_tsv, render_spectrogram_svg, slice_call_wav_clips,
     CallSlicerConfig, SpectrogramPalette,
 };
+use crate::json_util::{
+    export_ecosound_indices_summary_json, export_ecosound_slice_summary_json,
+    write_json_summary_file,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliPalette {
@@ -102,6 +106,10 @@ pub enum EcosoundSubcommand {
         /// Biophony upper frequency bound (`Hz`) for `NDSI` & `ACI`.
         #[arg(long, default_value_t = 11_000.0)]
         bio_max_hz: f64,
+
+        /// Optional path to write structured JSON soundscape biodiversity indices.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Detect vocalizations in a target frequency band and export Raven Pro `.tsv` selections, `.svg` spectrogram, and sliced `.wav` clips.
@@ -157,6 +165,10 @@ pub enum EcosoundSubcommand {
         /// Color palette for `.svg` spectrogram.
         #[arg(long, value_enum, default_value_t = CliPalette::Magma)]
         palette: CliPalette,
+
+        /// Optional path to write structured JSON vocalization detections.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Write a built-in synthetic `.wav` field recording (44.1 kHz dawn chorus or 192 kHz ultrasonic bat pass) to disk.
@@ -184,7 +196,18 @@ pub fn run_ecosound_cli(args: EcosoundArgs) -> Result<(), String> {
             anthro_max_hz,
             bio_min_hz,
             bio_max_hz,
+            json_out,
         }) => {
+            let dataset_label = wav
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    if ultrasonic {
+                        String::from("demo_ultrasonic_bat_recording")
+                    } else {
+                        String::from("demo_dawn_chorus_recording")
+                    }
+                });
             let rec = load_or_demo_wav(wav.as_ref(), ultrasonic)?;
             let spec = compute_stft_spectrogram(
                 &rec,
@@ -226,6 +249,17 @@ pub fn run_ecosound_cli(args: EcosoundArgs) -> Result<(), String> {
                 "ADI / AEI (Villanueva) : ADI={:.4} (Shannon)  |  AEI={:.4} (Gini)",
                 idx.adi_shannon, idx.aei_gini
             );
+            if let Some(jp) = json_out {
+                let json = export_ecosound_indices_summary_json(
+                    &dataset_label,
+                    &rec,
+                    &idx,
+                    (anthro_min_hz, anthro_max_hz),
+                    (bio_min_hz, bio_max_hz),
+                );
+                write_json_summary_file(&jp, &json, "ecosound indices")?;
+                println!("Wrote EcoSound Indices JSON -> {}", jp.display());
+            }
             Ok(())
         }
         Some(EcosoundSubcommand::Slice {
@@ -242,7 +276,18 @@ pub fn run_ecosound_cli(args: EcosoundArgs) -> Result<(), String> {
             raven_out,
             svg_out,
             palette,
+            json_out,
         }) => {
+            let dataset_label = wav
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    if ultrasonic {
+                        String::from("demo_ultrasonic_bat_recording")
+                    } else {
+                        String::from("demo_dawn_chorus_recording")
+                    }
+                });
             let rec = load_or_demo_wav(wav.as_ref(), ultrasonic)?;
             let spec = compute_stft_spectrogram(&rec, &SpectrogramConfig::default())?;
             let cfg = CallSlicerConfig {
@@ -309,6 +354,12 @@ pub fn run_ecosound_cli(args: EcosoundArgs) -> Result<(), String> {
                         .map_err(|e| format!("Failed writing clip '{}': {e}", p.display()))?;
                 }
                 println!("Exported {} sliced .wav call clips -> {}", clips.len(), dir.display());
+            }
+
+            if let Some(jp) = json_out {
+                let json = export_ecosound_slice_summary_json(&dataset_label, &rec, &cfg, &events);
+                write_json_summary_file(&jp, &json, "ecosound slice")?;
+                println!("Wrote EcoSound Slice JSON -> {}", jp.display());
             }
 
             Ok(())

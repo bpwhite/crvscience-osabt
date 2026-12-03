@@ -25,6 +25,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
+use crate::json_util::{
+    export_plate_fit_summary_json, export_plate_qc_summary_json, write_json_summary_file,
+};
 use crate::plate_curve::{
     demo_measured_96well_plate, evaluate_plate_qc_and_normalize, fit_all_plate_compounds,
     fit_four_param_logistic, render_4pl_curves_svg, FourParamLogisticFit,
@@ -84,6 +87,9 @@ pub enum PlateSubcommand {
         /// Optional `.svg` semi-log 4PL curve figure path.
         #[arg(long)]
         svg_out: Option<PathBuf>,
+        /// Optional path to write a structured JSON summary of fitted 4PL curves.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 
     /// Compute Zhang et al. (1999) `Z'`-factor, `SSMD`, and `%CV` on the built-in or measured assay plate.
@@ -91,6 +97,9 @@ pub enum PlateSubcommand {
         /// Optional `.svg` viability heatmap output path.
         #[arg(long)]
         heatmap_svg: Option<PathBuf>,
+        /// Optional path to write a structured JSON summary of microplate QC metrics.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -176,7 +185,15 @@ pub fn run_plate_cli(args: PlateArgs) -> Result<(), String> {
             );
             Ok(())
         }
-        Some(PlateSubcommand::Fit { input, svg_out }) => {
+        Some(PlateSubcommand::Fit {
+            input,
+            svg_out,
+            json_out,
+        }) => {
+            let dataset_label = input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| String::from("demo_measured_96well_plate"));
             let fits: Vec<FourParamLogisticFit> = match input {
                 Some(p) => {
                     let raw = fs::read_to_string(&p)
@@ -218,9 +235,17 @@ pub fn run_plate_cli(args: PlateArgs) -> Result<(), String> {
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", sp.display()))?;
                 eprintln!("Saved 4PL dose-response SVG -> {}", sp.display());
             }
+            if let Some(jp) = json_out {
+                let json = export_plate_fit_summary_json(&dataset_label, &fits);
+                write_json_summary_file(&jp, &json, "plate fit")?;
+                eprintln!("Saved 4PL fit JSON summary -> {}", jp.display());
+            }
             Ok(())
         }
-        Some(PlateSubcommand::Qc { heatmap_svg }) => {
+        Some(PlateSubcommand::Qc {
+            heatmap_svg,
+            json_out,
+        }) => {
             let mut plate = demo_measured_96well_plate();
             let qc = evaluate_plate_qc_and_normalize(&mut plate)?;
             println!("=== Zhang et al. (1999) Microplate Assay QC ===");
@@ -240,6 +265,11 @@ pub fn run_plate_cli(args: PlateArgs) -> Result<(), String> {
                 fs::write(&sp, render_plate_map_svg(&plate))
                     .map_err(|e| format!("Failed writing SVG '{}': {e}", sp.display()))?;
                 println!("Saved heatmap SVG      -> {}", sp.display());
+            }
+            if let Some(jp) = json_out {
+                let json = export_plate_qc_summary_json("demo_measured_96well_plate", &qc);
+                write_json_summary_file(&jp, &json, "plate QC")?;
+                println!("Saved QC JSON summary  -> {}", jp.display());
             }
             Ok(())
         }
